@@ -1,0 +1,6 @@
+{
+  "name": "ToneDesk",
+  "description": "Minimalist DAP Home Launcher and Hi-Fi Music Player with inline synced lyrics, universal media session control, signal path readout, Silent DAP Mode, and full-bleed lock screen.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1277 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.lyrics.EmbeddedLyricsExtractor
+import com.example.lyrics.OnlineLyricsClient
+import com.example.media.LocalAudioEngine
+import com.example.media.LocalLibraryRepository
+import com.example.media.MediaSessionBridge
+import com.example.media.SignalPathMonitor
+import com.example.model.AlbumGroup
+import com.example.model.ArtistGroup
+import com.example.model.AudioFormatType
+import com.example.model.DapPreferences
+import com.example.model.DapTab
+import com.example.model.EqBand
+import com.example.model.InstalledAppInfo
+import com.example.model.LibraryFolderInfo
+import com.example.model.LibrarySubTab
+import com.example.model.LyricsDocument
+import com.example.model.PlaylistItem
+import com.example.model.QueueEndBehavior
+import com.example.model.RepeatMode
+import com.example.model.ReplayGainMode
+import com.example.model.ScreenOffVolumeBehavior
+import com.example.model.SignalPathInfo
+import com.example.model.SystemStatus
+import com.example.model.TrackClickBehavior
+import com.example.model.TrackItem
+import com.example.model.TrackSortOption
+import com.example.model.TrackSource
+import com.example.system.AppLauncherRepository
+import com.example.system.DapPreferencesStore
+import com.example.system.SilentDapManager
+import com.example.system.SystemStatusMonitor
+import com.example.ui.theme.DapThemeMode
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+data class ToneDeskUiState(
+    val activeTab: DapTab? = null, // null = Main Menu (Home Player Dashboard)
+    val isLockScreenVisible: Boolean = false,
+    val isFullLyricsVisible: Boolean = false,
+    val isSignalPathVisible: Boolean = false,
+    val systemStatus: SystemStatus = SystemStatus(),
+    val preferences: DapPreferences = DapPreferences(),
+    val libraryTracks: List<TrackItem> = emptyList(),
+    val safTracks: List<TrackItem> = emptyList(),
+    val demoTracks: List<TrackItem> = emptyList(),
+    val selectedFormatFilter: AudioFormatType = AudioFormatType.ALL,
+    val librarySubTab: LibrarySubTab = LibrarySubTab.TRACKS,
+    val librarySearchQuery: String = "",
+    val isLibrarySearchVisible: Boolean = false,
+    val trackSortOption: TrackSortOption = TrackSortOption.TITLE,
+    val trackSortAscending: Boolean = true,
+    val playlists: List<PlaylistItem> = emptyList(),
+    val customLrcUris: Map<String, String> = emptyMap(),
+    val upNextQueue: List<TrackItem> = emptyList(),
+    val hasAudioPermission: Boolean = false,
+    val isMediaListenerGranted: Boolean = false,
+    val isDndPolicyGranted: Boolean = false,
+    val isSilentDapActive: Boolean = false,
+    val isExternalSessionActive: Boolean = false,
+    val externalAppLabel: String? = null,
+    val isScanningLibrary: Boolean = false,
+    val currentTrack: TrackItem? = null,
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.ALL,
+    val lyrics: LyricsDocument = LyricsDocument.Empty,
+    val signalPath: SignalPathInfo = SignalPathInfo(),
+    val eqBands: List<EqBand> = emptyList(),
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val appSearchQuery: String = "",
+    val statusBannerMessage: String? = null,
+    val isSafeVolumeActive: Boolean = false,
+    val safeVolumeWarningMessage: String? = null,
+) {
+    val availableFolders: List<LibraryFolderInfo>
+        get() = libraryTracks
+            .mapNotNull { track ->
+                val parent = track.filePath?.let { File(it).parentFile } ?: return@mapNotNull null
+                parent.absolutePath to parent.name.ifBlank { parent.absolutePath }
+            }
+            .groupBy { it.first }
+            .map { (path, items) ->
+                LibraryFolderInfo(
+                    path = path,
+                    displayName = items.first().second,
+                    trackCount = items.size,
+                )
+            }
+            .sortedBy { it.displayName.lowercase() }
+
+    val allAvailableTracks: List<TrackItem>
+        get() {
+            if (preferences.hasWhitelistFolders) {
+                val allowedMediaStore = if (preferences.whitelistFolderPaths.isEmpty()) {
+                    emptyList()
+                } else {
+                    libraryTracks.filter { track ->
+                        LocalLibraryRepository.isInsideAnyFolder(
+                            filePath = track.filePath,
+                            allowedFolders = preferences.whitelistFolderPaths,
+                        )
+                    }
+                }
+                val combined = (safTracks + allowedMediaStore).distinctBy {
+                    "${it.title.lowercase()}|${it.artist.lowercase()}|${it.durationMs / 1000L}"
+                }
+                return combined
+            }
+            return libraryTracks.ifEmpty { demoTracks }
+        }
+
+    val displayedLibrary: List<TrackItem>
+        get() {
+            val base = allAvailableTracks
+            val formatFiltered = if (selectedFormatFilter == AudioFormatType.ALL) {
+                base
+            } else {
+                base.filter { it.format == selectedFormatFilter }
+            }
+            val query = librarySearchQuery.trim().lowercase()
+            val searched = if (query.isEmpty()) {
+                formatFiltered
+            } else {
+                formatFiltered.filter {
+                    it.title.lowercase().contains(query) ||
+                        it.artist.lowercase().contains(query) ||
+                        it.album.lowercase().contains(query)
+                }
+            }
+            val sorted = when (trackSortOption) {
+                TrackSortOption.TITLE -> searched.sortedBy { it.title.lowercase() }
+                TrackSortOption.ARTIST -> searched.sortedWith(
+                    compareBy<TrackItem> { it.artist.lowercase() }.thenBy { it.title.lowercase() },
+                )
+                TrackSortOption.DURATION -> searched.sortedBy { it.durationMs }
+                TrackSortOption.RECENT -> searched.sortedBy { it.dateAddedSec }
+            }
+            return if (trackSortAscending) sorted else sorted.reversed()
+        }
+
+    val albumGroups: List<AlbumGroup>
+        get() = displayedLibrary
+            .groupBy { "${it.album.lowercase()}__${it.artist.lowercase()}" }
+            .map { (key, tracks) ->
+                val rep = tracks.first()
+                AlbumGroup(
+                    key = key,
+                    album = rep.album,
+                    artist = rep.artist,
+                    tracks = tracks,
+                    representativeTrack = rep,
+                )
+            }
+            .sortedBy { it.album.lowercase() }
+
+    val artistGroups: List<ArtistGroup>
+        get() = displayedLibrary
+            .groupBy { it.artist.lowercase() }
+            .map { (key, tracks) ->
+                val rep = tracks.first()
+                ArtistGroup(
+                    key = key,
+                    artist = rep.artist,
+                    albumCount = tracks.map { it.album.lowercase() }.distinct().size,
+                    tracks = tracks,
+                    representativeTrack = rep,
+                )
+            }
+            .sortedBy { it.artist.lowercase() }
+
+    val displayedPlaylists: List<PlaylistItem>
+        get() {
+            val q = librarySearchQuery.trim().lowercase()
+            return if (q.isEmpty()) playlists
+            else playlists.filter { it.name.lowercase().contains(q) }
+        }
+
+    fun tracksForPlaylist(playlist: PlaylistItem): List<TrackItem> {
+        val lookup = allAvailableTracks.associateBy { it.id }
+        return playlist.trackIds.mapNotNull { lookup[it] }
+    }
+
+    val usingDemoFallback: Boolean
+        get() = !preferences.hasWhitelistFolders && libraryTracks.isEmpty()
+
+    val filteredApps: List<InstalledAppInfo>
+        get() {
+            val q = appSearchQuery.trim().lowercase()
+            return if (q.isEmpty()) installedApps
+            else installedApps.filter {
+                it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+            }
+        }
+}
+
+class ToneDeskViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val ctx = application.applicationContext
+    private val preferencesStore = DapPreferencesStore(ctx)
+    private val signalMonitor = SignalPathMonitor(ctx)
+    private val audioEngine = LocalAudioEngine(ctx) {
+        viewModelScope.launch { onTrackCompleted() }
+    }
+
+    private val _uiState = MutableStateFlow(ToneDeskUiState())
+    val uiState: StateFlow<ToneDeskUiState> = _uiState.asStateFlow()
+
+    private var lastLoadedLyricsTrackId: String? = null
+    private var pendingLrcTargetTrackId: String? = null
+    private var bannerClearJob: kotlinx.coroutines.Job? = null
+    private var wasUsbDacConnected: Boolean = false
+    private var lastScannedSafUris: Set<String> = emptySet()
+
+    init {
+        val demos = LocalLibraryRepository.createDemoTracks()
+        _uiState.update {
+            it.copy(
+                demoTracks = demos,
+                currentTrack = demos.firstOrNull(),
+                durationMs = demos.firstOrNull()?.durationMs ?: 0L,
+                eqBands = audioEngine.getEqBands(),
+            )
+        }
+        demos.firstOrNull()?.let { initial ->
+            audioEngine.loadAndPlay(initial, autoPlay = false)
+            loadLyricsFor(initial)
+        }
+
+        signalMonitor.start()
+        observeSystemStatus()
+        observePreferences()
+        observePlaylists()
+        observeCustomLrcUris()
+        observeSignalPath()
+        observeExternalSession()
+        startPlaybackPositionTicker()
+
+        refreshPermissionsAndState()
+        loadInstalledApps()
+    }
+
+    fun refreshPermissionsAndState() {
+        val audioGranted = LocalLibraryRepository.hasAudioPermission(ctx)
+        val listenerGranted = MediaSessionBridge.checkPermission(ctx)
+        val dndGranted = SilentDapManager.isPolicyAccessGranted(ctx)
+        val dndActive = if (dndGranted) SilentDapManager.isSilentDapActive(ctx) else false
+
+        _uiState.update {
+            it.copy(
+                hasAudioPermission = audioGranted,
+                isMediaListenerGranted = listenerGranted,
+                isDndPolicyGranted = dndGranted,
+                isSilentDapActive = dndActive,
+            )
+        }
+        if (audioGranted && _uiState.value.libraryTracks.isEmpty()) {
+            scanLibrary()
+        }
+        signalMonitor.refresh()
+    }
+
+    fun scanLibrary() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isScanningLibrary = true) }
+            val safUris = _uiState.value.preferences.whitelistFolderUris
+            lastScannedSafUris = safUris
+            val mediaTracks = LocalLibraryRepository.scanDeviceLibrary(ctx)
+            val safScanned = LocalLibraryRepository.scanSafTreeFolders(ctx, safUris)
+            var trackToSelect: TrackItem? = null
+            _uiState.update { state ->
+                val switchToFirst = state.libraryTracks.isEmpty() &&
+                    state.safTracks.isEmpty() &&
+                    (mediaTracks.isNotEmpty() || safScanned.isNotEmpty()) &&
+                    !state.isExternalSessionActive &&
+                    state.currentTrack?.source == TrackSource.DEMO
+                val updated = state.copy(
+                    libraryTracks = mediaTracks,
+                    safTracks = safScanned,
+                    isScanningLibrary = false,
+                    hasAudioPermission = LocalLibraryRepository.hasAudioPermission(ctx),
+                )
+                if (switchToFirst) {
+                    val first = updated.allAvailableTracks.firstOrNull()
+                    if (first != null && first.source != TrackSource.DEMO) {
+                        trackToSelect = first
+                    }
+                }
+                updated
+            }
+            trackToSelect?.let { first ->
+                selectTrack(first, autoPlay = false, stayOnCurrentTab = true)
+            }
+            val visibleCount = _uiState.value.allAvailableTracks.size
+            if (_uiState.value.preferences.hasWhitelistFolders) {
+                showBanner("$visibleCount whitelisted tracks indexed")
+            } else if (mediaTracks.isNotEmpty()) {
+                showBanner("${mediaTracks.size} local tracks indexed")
+            } else {
+                showBanner("No local audio files found")
+            }
+        }
+    }
+
+    fun importAudioFile(uri: Uri) {
+        viewModelScope.launch {
+            val track = LocalLibraryRepository.loadTrackFromUri(ctx, uri) ?: return@launch
+            _uiState.update { state ->
+                val merged = listOf(track) + state.libraryTracks.filterNot { it.id == track.id }
+                state.copy(libraryTracks = merged)
+            }
+            selectTrack(track, autoPlay = true, stayOnCurrentTab = false)
+        }
+    }
+
+    fun prepareLrcAttachment(trackId: String?) {
+        pendingLrcTargetTrackId = trackId ?: _uiState.value.currentTrack?.id
+    }
+
+    fun attachLrcFile(uri: Uri) {
+        val targetId = pendingLrcTargetTrackId ?: _uiState.value.currentTrack?.id
+        pendingLrcTargetTrackId = null
+
+        viewModelScope.launch {
+            val doc = EmbeddedLyricsExtractor.loadFromLrcUri(ctx, uri)
+            if (!doc.isEmpty) {
+                if (!targetId.isNullOrBlank()) {
+                    val updatedMap = _uiState.value.customLrcUris.toMutableMap()
+                    updatedMap[targetId] = uri.toString()
+                    preferencesStore.saveCustomLrcUris(updatedMap)
+                }
+                if (targetId == null || _uiState.value.currentTrack?.id == targetId) {
+                    _uiState.update { it.copy(lyrics = doc) }
+                }
+                showBanner("Attached ${doc.lines.size} lyric lines")
+            } else {
+                showBanner("No valid LRC lines found")
+            }
+        }
+    }
+
+    fun setLibrarySubTab(subTab: LibrarySubTab) {
+        _uiState.update { it.copy(librarySubTab = subTab) }
+    }
+
+    fun toggleLibrarySearchVisible() {
+        _uiState.update {
+            val nextVisible = !it.isLibrarySearchVisible
+            it.copy(
+                isLibrarySearchVisible = nextVisible,
+                librarySearchQuery = if (!nextVisible) "" else it.librarySearchQuery,
+            )
+        }
+    }
+
+    fun updateLibrarySearchQuery(query: String) {
+        _uiState.update { it.copy(librarySearchQuery = query) }
+    }
+
+    fun setTrackSort(option: TrackSortOption) {
+        _uiState.update { state ->
+            if (state.trackSortOption == option) {
+                state.copy(trackSortAscending = !state.trackSortAscending)
+            } else {
+                val defaultAsc = option != TrackSortOption.RECENT
+                state.copy(trackSortOption = option, trackSortAscending = defaultAsc)
+            }
+        }
+    }
+
+    fun shuffleAll(tracks: List<TrackItem> = _uiState.value.displayedLibrary) {
+        if (tracks.isEmpty()) return
+        val shuffled = tracks.shuffled()
+        val first = shuffled.first()
+        _uiState.update {
+            it.copy(
+                shuffleEnabled = true,
+                upNextQueue = shuffled.drop(1),
+            )
+        }
+        selectTrack(first, autoPlay = true, stayOnCurrentTab = true)
+        showBanner("Shuffling ${tracks.size} tracks")
+    }
+
+    fun playTrackNext(track: TrackItem) {
+        _uiState.update { state ->
+            val cleaned = state.upNextQueue.filterNot { it.id == track.id }
+            state.copy(upNextQueue = listOf(track) + cleaned)
+        }
+        showBanner("Playing next: ${track.title}")
+    }
+
+    fun createPlaylist(name: String, initialTrackId: String? = null) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val newPlaylist = PlaylistItem(
+            id = "pl_${UUID.randomUUID().toString().take(8)}",
+            name = trimmed,
+            trackIds = if (initialTrackId != null) listOf(initialTrackId) else emptyList(),
+        )
+        val updated = _uiState.value.playlists + newPlaylist
+        viewModelScope.launch { preferencesStore.savePlaylists(updated) }
+        showBanner("Created playlist \"$trimmed\"")
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        val updated = _uiState.value.playlists.filterNot { it.id == playlistId }
+        viewModelScope.launch { preferencesStore.savePlaylists(updated) }
+    }
+
+    fun addTrackToPlaylist(playlistId: String, trackId: String) {
+        var playlistName = ""
+        val updated = _uiState.value.playlists.map { pl ->
+            if (pl.id == playlistId) {
+                playlistName = pl.name
+                val ids = if (trackId in pl.trackIds) pl.trackIds else pl.trackIds + trackId
+                pl.copy(trackIds = ids)
+            } else pl
+        }
+        viewModelScope.launch { preferencesStore.savePlaylists(updated) }
+        if (playlistName.isNotEmpty()) showBanner("Added to \"$playlistName\"")
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        val updated = _uiState.value.playlists.map { pl ->
+            if (pl.id == playlistId) pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+            else pl
+        }
+        viewModelScope.launch { preferencesStore.savePlaylists(updated) }
+    }
+
+    fun loadInstalledApps() {
+        viewModelScope.launch {
+            val apps = AppLauncherRepository.loadInstalledApps(ctx)
+            _uiState.update { it.copy(installedApps = apps) }
+        }
+    }
+
+    fun updateAppSearchQuery(query: String) {
+        _uiState.update { it.copy(appSearchQuery = query) }
+    }
+
+    fun launchExternalApp(packageName: String) {
+        AppLauncherRepository.launchApp(ctx, packageName)
+    }
+
+    fun selectTab(tab: DapTab?) {
+        _uiState.update { state ->
+            val next = if (tab != null && state.activeTab == tab && !state.isSignalPathVisible) null else tab
+            state.copy(activeTab = next, isSignalPathVisible = false)
+        }
+    }
+
+    fun showPlayerHome() {
+        _uiState.update { it.copy(activeTab = null, isSignalPathVisible = false) }
+    }
+
+    fun openSignalPath() {
+        _uiState.update { it.copy(isSignalPathVisible = true) }
+    }
+
+    fun dismissSignalPath() {
+        _uiState.update { it.copy(isSignalPathVisible = false) }
+    }
+
+    fun openLockScreen() {
+        if (!_uiState.value.preferences.lockScreenModeEnabled) return
+        _uiState.update { it.copy(isLockScreenVisible = true) }
+    }
+
+    fun dismissLockScreen() {
+        _uiState.update { it.copy(isLockScreenVisible = false) }
+    }
+
+    fun openFullLyrics() {
+        _uiState.update { it.copy(isFullLyricsVisible = true) }
+    }
+
+    fun dismissFullLyrics() {
+        _uiState.update { it.copy(isFullLyricsVisible = false) }
+    }
+
+    fun toggleFavoriteTrack(trackId: String) {
+        val current = _uiState.value.preferences.favoriteTrackIds
+        val updated = if (trackId in current) current - trackId else current + trackId
+        _uiState.update { it.copy(preferences = it.preferences.copy(favoriteTrackIds = updated)) }
+        viewModelScope.launch { preferencesStore.setFavoriteTrackIds(updated) }
+        showBanner(if (trackId in updated) "Added to favorites" else "Removed from favorites")
+    }
+
+    fun setFormatFilter(format: AudioFormatType) {
+        _uiState.update { it.copy(selectedFormatFilter = format) }
+    }
+
+    fun selectTrack(
+        track: TrackItem,
+        autoPlay: Boolean = true,
+        stayOnCurrentTab: Boolean = false,
+    ) {
+        val blockedBySpeakerGuard = autoPlay &&
+            !_uiState.value.preferences.allowSpeakerPlayback &&
+            !_uiState.value.signalPath.isExternalOutput
+
+        val effectiveAutoPlay = if (blockedBySpeakerGuard) false else autoPlay
+        if (blockedBySpeakerGuard) {
+            showBanner("Speaker playback blocked · Connect IEM, BT, or USB DAC")
+        }
+
+        _uiState.update {
+            it.copy(
+                currentTrack = track,
+                isExternalSessionActive = false,
+                externalAppLabel = null,
+                durationMs = track.durationMs,
+                positionMs = 0L,
+                isPlaying = effectiveAutoPlay,
+                activeTab = if (stayOnCurrentTab) it.activeTab else null,
+            )
+        }
+        audioEngine.loadAndPlay(track, autoPlay = effectiveAutoPlay)
+        loadLyricsFor(track)
+
+        if (track.source == TrackSource.LOCAL && track.contentUri != null) {
+            viewModelScope.launch {
+                val inspected = LocalLibraryRepository.inspectTrackTechnicalSpec(ctx, track)
+                _uiState.update { state ->
+                    if (state.currentTrack?.id == inspected.id) {
+                        state.copy(currentTrack = inspected)
+                    } else state
+                }
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        if (_uiState.value.isExternalSessionActive) {
+            MediaSessionBridge.playPause()
+            return
+        }
+        val currentlyPlaying = audioEngine.isPlaying()
+        if (currentlyPlaying) {
+            audioEngine.pause()
+            _uiState.update { it.copy(isPlaying = false) }
+        } else {
+            if (!_uiState.value.preferences.allowSpeakerPlayback &&
+                !_uiState.value.signalPath.isExternalOutput
+            ) {
+                showBanner("Speaker playback blocked · Connect IEM, BT, or USB DAC")
+                return
+            }
+            val current = _uiState.value.currentTrack
+            if (current != null) {
+                audioEngine.play()
+                _uiState.update { it.copy(isPlaying = true) }
+            }
+        }
+    }
+
+    fun playNext() {
+        if (_uiState.value.isExternalSessionActive) {
+            MediaSessionBridge.skipNext()
+            return
+        }
+        val state = _uiState.value
+        if (state.upNextQueue.isNotEmpty()) {
+            val next = state.upNextQueue.first()
+            _uiState.update { it.copy(upNextQueue = it.upNextQueue.drop(1)) }
+            selectTrack(next, autoPlay = true, stayOnCurrentTab = state.activeTab != null)
+            return
+        }
+        val queue = activeQueue()
+        if (queue.isEmpty()) return
+        val currentIdx = queue.indexOfFirst { it.id == state.currentTrack?.id }
+        val nextTrack = if (state.shuffleEnabled && queue.size > 1) {
+            val candidates = queue.filterNot { it.id == state.currentTrack?.id }
+            candidates.random()
+        } else {
+            val nextIdx = if (currentIdx >= 0) (currentIdx + 1) % queue.size else 0
+            queue[nextIdx]
+        }
+        selectTrack(nextTrack, autoPlay = true, stayOnCurrentTab = state.activeTab != null)
+    }
+
+    fun playPrevious() {
+        if (_uiState.value.isExternalSessionActive) {
+            MediaSessionBridge.skipPrevious()
+            return
+        }
+        if (_uiState.value.positionMs > 4_000L) {
+            seekTo(0L)
+            return
+        }
+        val state = _uiState.value
+        val queue = activeQueue()
+        if (queue.isEmpty()) return
+        val currentIdx = queue.indexOfFirst { it.id == state.currentTrack?.id }
+        val prevIdx = if (currentIdx > 0) currentIdx - 1 else queue.lastIndex
+        selectTrack(queue[prevIdx], autoPlay = true, stayOnCurrentTab = state.activeTab != null)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val clamped = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(1L))
+        if (_uiState.value.isExternalSessionActive) {
+            MediaSessionBridge.seekTo(clamped)
+            _uiState.update { it.copy(positionMs = clamped) }
+            return
+        }
+        audioEngine.seekTo(clamped)
+        _uiState.update { it.copy(positionMs = clamped) }
+    }
+
+    fun toggleShuffle() {
+        _uiState.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+    }
+
+    fun cycleRepeatMode() {
+        _uiState.update { state ->
+            val next = when (state.repeatMode) {
+                RepeatMode.OFF -> RepeatMode.ALL
+                RepeatMode.ALL -> RepeatMode.ONE
+                RepeatMode.ONE -> RepeatMode.OFF
+            }
+            state.copy(repeatMode = next)
+        }
+    }
+
+    fun toggleSilentDapMode() {
+        val nowActive = SilentDapManager.toggleSilentDap(ctx)
+        _uiState.update {
+            it.copy(
+                isDndPolicyGranted = SilentDapManager.isPolicyAccessGranted(ctx),
+                isSilentDapActive = nowActive,
+            )
+        }
+    }
+
+    fun openNotificationListenerSettings() {
+        MediaSessionBridge.openNotificationListenerSettings(ctx)
+    }
+
+    fun openDndPolicySettings() {
+        SilentDapManager.openPolicySettings(ctx)
+    }
+
+    fun openHomeLauncherPicker() {
+        SilentDapManager.openHomeLauncherSettings(ctx)
+    }
+
+    fun setThemeMode(mode: DapThemeMode) {
+        viewModelScope.launch { preferencesStore.setThemeMode(mode) }
+    }
+
+    fun setAlwaysShowLyrics(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setAlwaysShowLyrics(enabled) }
+    }
+
+    fun setLyricsScale(scale: Float) {
+        viewModelScope.launch { preferencesStore.setLyricsScale(scale) }
+    }
+
+    fun setLockScreenBlur(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setLockScreenBlur(enabled) }
+    }
+
+    fun setUsbDirectPreferred(enabled: Boolean) {
+        signalMonitor.setBitPerfectPreferred(enabled || _uiState.value.preferences.bitPerfectModeEnabled)
+        viewModelScope.launch { preferencesStore.setUsbDirectPreferred(enabled) }
+    }
+
+    fun setBitPerfectModeEnabled(enabled: Boolean) {
+        val prefs = _uiState.value.preferences
+        val bypassEq = enabled || prefs.directOutputEnabled
+        audioEngine.setDirectOutputBypass(bypassEq)
+        viewModelScope.launch { preferencesStore.setBitPerfectModeEnabled(enabled) }
+
+        if (enabled) {
+            enforceSafetyVolumeGuard(reason = "Bit-Perfect Mode enabled")
+        } else {
+            audioEngine.setSafetyCapMultiplier(1.0f)
+            _uiState.update { it.copy(isSafeVolumeActive = false) }
+            signalMonitor.updateAudioEngineFlags(
+                directOutput = prefs.directOutputEnabled,
+                internalResampling = prefs.internalResamplingEnabled,
+                replayGain = prefs.replayGainMode,
+                bitPerfect = false,
+                safeVolActive = false,
+            )
+            showBanner("Bit-Perfect Mode off")
+        }
+    }
+
+    fun setBitPerfectMaxSafeVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(10, 100)
+        viewModelScope.launch { preferencesStore.setBitPerfectMaxSafeVolumePercent(clamped) }
+        if (_uiState.value.isSafeVolumeActive || _uiState.value.preferences.bitPerfectModeEnabled) {
+            val fraction = clamped / 100f
+            audioEngine.setSafetyCapMultiplier(fraction)
+        }
+    }
+
+    fun setSoftRampInEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setSoftRampInEnabled(enabled) }
+    }
+
+    fun dismissSafeVolumeWarning() {
+        _uiState.update { it.copy(safeVolumeWarningMessage = null) }
+    }
+
+    private fun enforceSafetyVolumeGuard(reason: String) {
+        val prefs = _uiState.value.preferences
+        val safePercent = prefs.bitPerfectMaxSafeVolumePercent.coerceIn(10, 100)
+        val audioManager = ctx.getSystemService(android.media.AudioManager::class.java)
+        var cappedSystemVol = false
+        if (audioManager != null) {
+            val maxVol = audioManager.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val currentVol = audioManager.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+            val safeSysVol = kotlin.math.floor((safePercent / 100f) * maxVol).toInt().coerceAtLeast(1)
+            if (currentVol > safeSysVol) {
+                audioManager.setStreamVolume(
+                    android.media.AudioManager.STREAM_MUSIC,
+                    safeSysVol,
+                    android.media.AudioManager.FLAG_SHOW_UI,
+                )
+                cappedSystemVol = true
+            }
+        }
+        // Always enforce software headroom safety ceiling & reset fine volume step cache
+        fineVolumeStepIndex = -1
+        audioEngine.setSafetyCapMultiplier((safePercent / 100f).coerceIn(0.10f, 1.0f))
+        if (prefs.softRampInEnabled) {
+            audioEngine.armSoftRampIn()
+        }
+        _uiState.update {
+            it.copy(
+                isSafeVolumeActive = true,
+                safeVolumeWarningMessage = "$reason. Volume automatically capped to $safePercent%" +
+                    (if (cappedSystemVol) " (hardware + software)" else " (safe limit)") +
+                    (if (prefs.softRampInEnabled) " with Soft Ramp-In active." else " to protect your hearing."),
+            )
+        }
+        signalMonitor.updateAudioEngineFlags(
+            directOutput = prefs.directOutputEnabled || prefs.bitPerfectModeEnabled,
+            internalResampling = prefs.internalResamplingEnabled,
+            replayGain = prefs.replayGainMode,
+            bitPerfect = prefs.bitPerfectModeEnabled || reason.startsWith("Bit-Perfect"),
+            safeVolActive = true,
+        )
+        showBanner("SAFE VOL ACTIVE · Capped to $safePercent%")
+    }
+
+    fun setAllowSpeakerPlayback(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setAllowSpeakerPlayback(enabled) }
+        if (!enabled && !_uiState.value.signalPath.isExternalOutput && _uiState.value.isPlaying) {
+            if (_uiState.value.isExternalSessionActive) {
+                MediaSessionBridge.playPause()
+            } else {
+                audioEngine.pause()
+                _uiState.update { it.copy(isPlaying = false) }
+            }
+            showBanner("Paused · Speaker playback disabled")
+        }
+    }
+
+    fun setDirectOutputEnabled(enabled: Boolean) {
+        val prefs = _uiState.value.preferences
+        audioEngine.setDirectOutputBypass(enabled || prefs.bitPerfectModeEnabled)
+        signalMonitor.updateAudioEngineFlags(
+            directOutput = enabled,
+            internalResampling = prefs.internalResamplingEnabled,
+            replayGain = prefs.replayGainMode,
+            bitPerfect = prefs.bitPerfectModeEnabled,
+            safeVolActive = _uiState.value.isSafeVolumeActive,
+        )
+        viewModelScope.launch { preferencesStore.setDirectOutputEnabled(enabled) }
+        if (enabled) showBanner("Direct Output enabled · EQ bypassed")
+    }
+
+    fun setInternalResamplingEnabled(enabled: Boolean) {
+        val prefs = _uiState.value.preferences
+        signalMonitor.updateAudioEngineFlags(
+            directOutput = prefs.directOutputEnabled,
+            internalResampling = enabled,
+            replayGain = prefs.replayGainMode,
+            bitPerfect = prefs.bitPerfectModeEnabled,
+            safeVolActive = _uiState.value.isSafeVolumeActive,
+        )
+        viewModelScope.launch { preferencesStore.setInternalResamplingEnabled(enabled) }
+    }
+
+    fun setReplayGainMode(mode: ReplayGainMode) {
+        val prefs = _uiState.value.preferences
+        audioEngine.setReplayGainMode(mode)
+        signalMonitor.updateAudioEngineFlags(
+            directOutput = prefs.directOutputEnabled,
+            internalResampling = prefs.internalResamplingEnabled,
+            replayGain = mode,
+            bitPerfect = prefs.bitPerfectModeEnabled,
+            safeVolActive = _uiState.value.isSafeVolumeActive,
+        )
+        viewModelScope.launch { preferencesStore.setReplayGainMode(mode) }
+    }
+
+    private var fineVolumeStepIndex: Int = -1
+
+    fun setVolumeSteps(steps: Int) {
+        fineVolumeStepIndex = -1
+        viewModelScope.launch { preferencesStore.setVolumeSteps(steps) }
+        showBanner("Volume steps set to $steps")
+    }
+
+    fun adjustFineVolume(direction: Int) {
+        val steps = _uiState.value.preferences.volumeSteps.coerceIn(15, 100)
+        val audioManager = ctx.getSystemService(android.media.AudioManager::class.java) ?: return
+        val maxSys = audioManager.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curSys = audioManager.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
+
+        if (fineVolumeStepIndex < 0) {
+            fineVolumeStepIndex = ((curSys.toFloat() / maxSys.toFloat()) * steps).toInt().coerceIn(0, steps)
+        }
+        fineVolumeStepIndex = (fineVolumeStepIndex + direction).coerceIn(0, steps)
+        val fraction = fineVolumeStepIndex.toFloat() / steps.toFloat()
+        val targetSys = kotlin.math.ceil(fraction * maxSys).toInt().coerceIn(0, maxSys)
+        audioManager.setStreamVolume(
+            android.media.AudioManager.STREAM_MUSIC,
+            targetSys,
+            android.media.AudioManager.FLAG_SHOW_UI,
+        )
+        val subStepTrim = if (targetSys > 0) {
+            val sysFrac = targetSys.toFloat() / maxSys.toFloat()
+            (fraction / sysFrac).coerceIn(0.1f, 1.0f)
+        } else 0f
+        audioEngine.setFineTrimVolume(subStepTrim)
+    }
+
+    fun setScreenOffVolumeBehavior(behavior: ScreenOffVolumeBehavior) {
+        viewModelScope.launch { preferencesStore.setScreenOffVolumeBehavior(behavior) }
+    }
+
+    fun openAndroidSoundSettings() {
+        SilentDapManager.openAndroidSoundSettings(ctx)
+    }
+
+    fun openSystemAudioEffects() {
+        SilentDapManager.openSystemAudioEffectsPanel(ctx, audioEngine.getAudioSessionId())
+    }
+
+    fun setFullScreenImmersive(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setFullScreenImmersive(enabled) }
+    }
+
+    fun setLockScreenModeEnabled(enabled: Boolean) {
+        if (!enabled) {
+            _uiState.update { it.copy(isLockScreenVisible = false) }
+        }
+        viewModelScope.launch { preferencesStore.setLockScreenModeEnabled(enabled) }
+    }
+
+    fun setTrackClickBehavior(behavior: TrackClickBehavior) {
+        viewModelScope.launch { preferencesStore.setTrackClickBehavior(behavior) }
+    }
+
+    fun setQueueEndBehavior(behavior: QueueEndBehavior) {
+        val syncedRepeat = when (behavior) {
+            QueueEndBehavior.STOP -> RepeatMode.OFF
+            QueueEndBehavior.REPEAT_LIST -> RepeatMode.ALL
+        }
+        _uiState.update { it.copy(repeatMode = syncedRepeat) }
+        viewModelScope.launch { preferencesStore.setQueueEndBehavior(behavior) }
+    }
+
+    fun addSafWhitelistFolder(uri: Uri) {
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(
+                uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        val uriStr = uri.toString()
+        val updated = _uiState.value.preferences.whitelistFolderUris + uriStr
+        _uiState.update { it.copy(preferences = it.preferences.copy(whitelistFolderUris = updated)) }
+        viewModelScope.launch {
+            preferencesStore.setWhitelistFolderUris(updated)
+            val name = LocalLibraryRepository.resolveSafFolderDisplayName(uriStr)
+            showBanner("Added folder \"$name\"")
+            scanLibrary()
+        }
+    }
+
+    fun removeSafWhitelistFolder(uriStr: String) {
+        runCatching {
+            ctx.contentResolver.releasePersistableUriPermission(
+                Uri.parse(uriStr),
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        val updated = _uiState.value.preferences.whitelistFolderUris - uriStr
+        _uiState.update { state ->
+            state.copy(
+                preferences = state.preferences.copy(whitelistFolderUris = updated),
+                safTracks = state.safTracks.filterNot { it.sourceFolderKey == uriStr },
+            )
+        }
+        viewModelScope.launch {
+            preferencesStore.setWhitelistFolderUris(updated)
+            val name = LocalLibraryRepository.resolveSafFolderDisplayName(uriStr)
+            showBanner("Removed folder \"$name\"")
+        }
+    }
+
+    fun toggleWhitelistFolderPath(folderPath: String) {
+        val current = _uiState.value.preferences.whitelistFolderPaths
+        val updated = if (folderPath in current) current - folderPath else current + folderPath
+        _uiState.update { it.copy(preferences = it.preferences.copy(whitelistFolderPaths = updated)) }
+        viewModelScope.launch { preferencesStore.setWhitelistFolderPaths(updated) }
+        val folderName = File(folderPath).name.ifBlank { folderPath }
+        showBanner(if (folderPath in updated) "Whitelisted \"$folderName\"" else "Removed \"$folderName\"")
+    }
+
+    fun clearWhitelistFolders() {
+        val oldUris = _uiState.value.preferences.whitelistFolderUris
+        oldUris.forEach { uriStr ->
+            runCatching {
+                ctx.contentResolver.releasePersistableUriPermission(
+                    Uri.parse(uriStr),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+        lastScannedSafUris = emptySet()
+        _uiState.update {
+            it.copy(
+                preferences = it.preferences.copy(
+                    whitelistFolderUris = emptySet(),
+                    whitelistFolderPaths = emptySet(),
+                ),
+                safTracks = emptyList(),
+            )
+        }
+        viewModelScope.launch {
+            preferencesStore.setWhitelistFolderUris(emptySet())
+            preferencesStore.setWhitelistFolderPaths(emptySet())
+            showBanner("Showing all standard audio folders")
+        }
+    }
+
+    fun toggleLibraryFolderExcluded(folderPath: String) {
+        toggleWhitelistFolderPath(folderPath)
+    }
+
+    fun setNetworkFeaturesEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setNetworkFeaturesEnabled(enabled) }
+        showBanner(if (enabled) "Network features enabled" else "Offline mode active")
+        if (enabled && _uiState.value.preferences.autoFetchLyricsOnline &&
+            _uiState.value.isExternalSessionActive &&
+            _uiState.value.lyrics.isEmpty
+        ) {
+            _uiState.value.currentTrack?.let { loadLyricsFor(it) }
+        }
+    }
+
+    fun setAutoFetchLyricsOnline(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setAutoFetchLyricsOnline(enabled) }
+        if (enabled) {
+            if (_uiState.value.preferences.networkFeaturesEnabled) {
+                if (_uiState.value.isExternalSessionActive && _uiState.value.lyrics.isEmpty) {
+                    _uiState.value.currentTrack?.let { loadLyricsFor(it) }
+                }
+                showBanner("Auto-fetch lyrics online enabled")
+            } else {
+                showBanner("Enable Network features to fetch online lyrics")
+            }
+        } else {
+            showBanner("Auto-fetch lyrics online off")
+        }
+    }
+
+    fun openAndroidMainSettings() {
+        SilentDapManager.openAndroidMainSettings(ctx)
+    }
+
+    fun updateEqBand(index: Int, levelDb: Float) {
+        audioEngine.setEqBand(index, levelDb)
+        val bands = audioEngine.getEqBands()
+        _uiState.update { it.copy(eqBands = bands) }
+        viewModelScope.launch {
+            preferencesStore.setEqBands(bands.map { it.levelDb })
+        }
+    }
+
+    fun resetEq() {
+        val flat = listOf(0f, 0f, 0f, 0f, 0f)
+        audioEngine.applyAllBands(flat)
+        _uiState.update { it.copy(eqBands = audioEngine.getEqBands()) }
+        viewModelScope.launch { preferencesStore.setEqBands(flat) }
+    }
+
+    private fun showBanner(message: String) {
+        bannerClearJob?.cancel()
+        _uiState.update { it.copy(statusBannerMessage = message) }
+        bannerClearJob = viewModelScope.launch {
+            delay(2500)
+            _uiState.update { it.copy(statusBannerMessage = null) }
+        }
+    }
+
+    private fun onTrackCompleted() {
+        when (_uiState.value.repeatMode) {
+            RepeatMode.ONE -> {
+                _uiState.value.currentTrack?.let {
+                    selectTrack(it, autoPlay = true, stayOnCurrentTab = _uiState.value.activeTab != null)
+                }
+            }
+            RepeatMode.ALL -> playNext()
+            RepeatMode.OFF -> {
+                val queue = activeQueue()
+                val idx = queue.indexOfFirst { it.id == _uiState.value.currentTrack?.id }
+                if (_uiState.value.upNextQueue.isNotEmpty() || idx in 0 until queue.lastIndex) {
+                    playNext()
+                } else {
+                    _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
+                }
+            }
+        }
+    }
+
+    private fun activeQueue(): List<TrackItem> =
+        _uiState.value.displayedLibrary.ifEmpty { _uiState.value.allAvailableTracks }
+
+    private fun loadLyricsFor(track: TrackItem) {
+        lastLoadedLyricsTrackId = track.id
+        viewModelScope.launch {
+            val customUriStr = _uiState.value.customLrcUris[track.id]
+            var doc = if (!customUriStr.isNullOrBlank()) {
+                val fromCustom = EmbeddedLyricsExtractor.loadFromLrcUri(ctx, Uri.parse(customUriStr))
+                if (!fromCustom.isEmpty) fromCustom
+                else EmbeddedLyricsExtractor.loadLyricsForTrack(
+                    context = ctx,
+                    filePath = track.filePath,
+                    contentUri = track.contentUri,
+                    embeddedLrcFallback = track.embeddedLrc,
+                )
+            } else {
+                EmbeddedLyricsExtractor.loadLyricsForTrack(
+                    context = ctx,
+                    filePath = track.filePath,
+                    contentUri = track.contentUri,
+                    embeddedLrcFallback = track.embeddedLrc,
+                )
+            }
+
+            // If playing from an external app and no local .lrc was attached, check matching local track
+            if (doc.isEmpty && track.source == TrackSource.SESSION) {
+                val matchingLocal = _uiState.value.libraryTracks.firstOrNull { local ->
+                    local.title.equals(track.title, ignoreCase = true) &&
+                        local.artist.equals(track.artist, ignoreCase = true)
+                }
+                if (matchingLocal != null) {
+                    val localDoc = EmbeddedLyricsExtractor.loadLyricsForTrack(
+                        context = ctx,
+                        filePath = matchingLocal.filePath,
+                        contentUri = matchingLocal.contentUri,
+                        embeddedLrcFallback = matchingLocal.embeddedLrc,
+                    )
+                    if (!localDoc.isEmpty) doc = localDoc
+                }
+            }
+
+            // Online auto-fetch via LRCLIB when enabled and Network features allows it
+            val prefs = _uiState.value.preferences
+            if (doc.isEmpty &&
+                track.source == TrackSource.SESSION &&
+                prefs.autoFetchLyricsOnline &&
+                prefs.networkFeaturesEnabled
+            ) {
+                doc = OnlineLyricsClient.fetchLyrics(
+                    context = ctx,
+                    title = track.title,
+                    artist = track.artist,
+                    album = track.album,
+                    durationMs = track.durationMs,
+                )
+            }
+
+            if (lastLoadedLyricsTrackId == track.id) {
+                _uiState.update { it.copy(lyrics = doc) }
+            }
+        }
+    }
+
+    private fun observeSystemStatus() {
+        viewModelScope.launch {
+            SystemStatusMonitor.observe(ctx).collect { status ->
+                _uiState.update { it.copy(systemStatus = status) }
+            }
+        }
+    }
+
+    private fun observePreferences() {
+        viewModelScope.launch {
+            preferencesStore.preferences.collect { prefs ->
+                signalMonitor.updateAudioEngineFlags(
+                    directOutput = prefs.directOutputEnabled,
+                    internalResampling = prefs.internalResamplingEnabled,
+                    replayGain = prefs.replayGainMode,
+                    bitPerfect = prefs.bitPerfectModeEnabled,
+                    safeVolActive = _uiState.value.isSafeVolumeActive || prefs.bitPerfectModeEnabled,
+                )
+                audioEngine.setDirectOutputBypass(prefs.directOutputEnabled || prefs.bitPerfectModeEnabled)
+                audioEngine.setReplayGainMode(prefs.replayGainMode)
+                if (prefs.bitPerfectModeEnabled) {
+                    audioEngine.setSafetyCapMultiplier(prefs.bitPerfectMaxSafeVolumePercent / 100f)
+                }
+                audioEngine.applyAllBands(prefs.eqBandsDb)
+                _uiState.update {
+                    val syncedRepeat = when {
+                        it.repeatMode == RepeatMode.ONE -> RepeatMode.ONE
+                        prefs.queueEndBehavior == QueueEndBehavior.STOP -> RepeatMode.OFF
+                        else -> RepeatMode.ALL
+                    }
+                    it.copy(
+                        preferences = prefs,
+                        repeatMode = syncedRepeat,
+                        isSafeVolumeActive = it.isSafeVolumeActive || prefs.bitPerfectModeEnabled,
+                        eqBands = audioEngine.getEqBands(),
+                    )
+                }
+                if (prefs.whitelistFolderUris != lastScannedSafUris && prefs.whitelistFolderUris.isNotEmpty()) {
+                    scanLibrary()
+                }
+            }
+        }
+    }
+
+    private fun observePlaylists() {
+        viewModelScope.launch {
+            preferencesStore.playlists.collect { list ->
+                _uiState.update { it.copy(playlists = list) }
+            }
+        }
+    }
+
+    private fun observeCustomLrcUris() {
+        viewModelScope.launch {
+            preferencesStore.customLrcUris.collect { map ->
+                _uiState.update { it.copy(customLrcUris = map) }
+            }
+        }
+    }
+
+    private fun observeSignalPath() {
+        viewModelScope.launch {
+            signalMonitor.signalPath.collect { info ->
+                val justPluggedUsbDac = info.isUsbDac && !wasUsbDacConnected
+                wasUsbDacConnected = info.isUsbDac
+
+                _uiState.update { it.copy(signalPath = info) }
+
+                // Safety Volume Guard: automatically cap volume whenever a new USB DAC is plugged in!
+                if (justPluggedUsbDac) {
+                    enforceSafetyVolumeGuard(reason = "USB DAC connected (${info.activeDeviceLabel})")
+                }
+
+                // Automatically pause if user unplugs headphones/DAC while Allow Speaker Playback is OFF
+                val state = _uiState.value
+                if (!state.preferences.allowSpeakerPlayback &&
+                    !info.isExternalOutput &&
+                    state.isPlaying
+                ) {
+                    if (state.isExternalSessionActive) {
+                        MediaSessionBridge.playPause()
+                    } else {
+                        audioEngine.pause()
+                        _uiState.update { it.copy(isPlaying = false) }
+                    }
+                    showBanner("Paused · External audio output disconnected")
+                }
+            }
+        }
+    }
+
+    private fun observeExternalSession() {
+        viewModelScope.launch {
+            MediaSessionBridge.isPermissionGranted.collect { granted ->
+                _uiState.update { it.copy(isMediaListenerGranted = granted) }
+            }
+        }
+        viewModelScope.launch {
+            MediaSessionBridge.sessionState.collect { ext ->
+                if (ext.isActive && ext.title.isNotBlank()) {
+                    if (ext.isPlaying && audioEngine.isPlaying()) {
+                        audioEngine.pause()
+                    }
+                    val streamTrack = TrackItem(
+                        id = "ext_${ext.packageName}_${ext.title.hashCode()}",
+                        title = ext.title,
+                        artist = ext.artist.ifBlank { ext.appLabel ?: "External Player" },
+                        album = ext.album,
+                        durationMs = ext.durationMs,
+                        format = AudioFormatType.STREAM,
+                        source = TrackSource.SESSION,
+                        albumArtUri = ext.artworkUri,
+                        artworkBitmap = ext.artwork,
+                        packageName = ext.packageName,
+                    )
+                    val trackChanged = lastLoadedLyricsTrackId != streamTrack.id
+                    _uiState.update { state ->
+                        state.copy(
+                            isExternalSessionActive = true,
+                            externalAppLabel = ext.appLabel,
+                            currentTrack = streamTrack,
+                            isPlaying = ext.isPlaying,
+                            durationMs = ext.durationMs,
+                            positionMs = MediaSessionBridge.getCurrentPositionMs(),
+                            lyrics = if (trackChanged) LyricsDocument.Empty else state.lyrics,
+                        )
+                    }
+                    if (trackChanged) {
+                        loadLyricsFor(streamTrack)
+                    }
+                } else if (_uiState.value.isExternalSessionActive) {
+                    val fallback = activeQueue().firstOrNull()
+                    _uiState.update {
+                        it.copy(
+                            isExternalSessionActive = false,
+                            externalAppLabel = null,
+                            currentTrack = fallback,
+                            durationMs = fallback?.durationMs ?: 0L,
+                            positionMs = 0L,
+                            isPlaying = false,
+                        )
+                    }
+                    fallback?.let { loadLyricsFor(it) }
+                }
+            }
+        }
+    }
+
+    private fun startPlaybackPositionTicker() {
+        viewModelScope.launch {
+            while (isActive) {
+                val state = _uiState.value
+                if (!state.isExternalSessionActive && state.isPlaying) {
+                    val pos = audioEngine.getPositionMs()
+                    if (pos != state.positionMs) {
+                        _uiState.update { it.copy(positionMs = pos) }
+                    }
+                } else if (state.isExternalSessionActive && state.isPlaying) {
+                    val livePos = MediaSessionBridge.getCurrentPositionMs()
+                    if (livePos != state.positionMs) {
+                        _uiState.update { it.copy(positionMs = livePos) }
+                    }
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        signalMonitor.stop()
+        audioEngine.release()
+        super.onCleared()
+    }
+}
