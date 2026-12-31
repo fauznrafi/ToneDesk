@@ -2,6 +2,10 @@
     <string name="app_name">ToneDesk</string>
     <string name="launcher_brand">TONEDESK</string>
     <string name="notification_listener_label">ToneDesk Media Bridge</string>
+    <string name="notif_channel_playback">Music Playback</string>
+    <string name="notif_channel_playback_desc">Persistent media controls for ToneDesk local playback</string>
+    <string name="cd_play">Play</string>
+    <string name="cd_pause">Pause</string>
 
     <!-- Navigation Dock -->
     <string name="nav_library">LIBRARY</string>

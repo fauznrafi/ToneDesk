@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.DapPreferences
 import com.example.model.PlaylistItem
 import com.example.model.QueueEndBehavior
+import com.example.model.RepeatMode
 import com.example.model.ReplayGainMode
 import com.example.model.ScreenOffVolumeBehavior
 import com.example.model.TrackClickBehavior
@@ -19,6 +21,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private val Context.dapDataStore by preferencesDataStore(name = "tonedesk_prefs")
+
+data class LastPlaybackState(
+    val trackId: String = "",
+    val trackUri: String = "",
+    val positionMs: Long = 0L,
+    val shuffleEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.ALL,
+)
 
 class DapPreferencesStore(private val context: Context) {
 
@@ -50,6 +60,11 @@ class DapPreferencesStore(private val context: Context) {
         val EQ_BANDS = stringPreferencesKey("eq_bands")
         val PLAYLISTS_JSON = stringPreferencesKey("playlists_json")
         val TRACK_LRC_URIS_JSON = stringPreferencesKey("track_lrc_uris_json")
+        val LAST_TRACK_ID = stringPreferencesKey("last_track_id")
+        val LAST_TRACK_URI = stringPreferencesKey("last_track_uri")
+        val LAST_POSITION_MS = longPreferencesKey("last_position_ms")
+        val LAST_SHUFFLE = booleanPreferencesKey("last_shuffle")
+        val LAST_REPEAT_MODE = stringPreferencesKey("last_repeat_mode")
     }
 
     val preferences: Flow<DapPreferences> = context.dapDataStore.data.map { prefs ->
@@ -143,6 +158,19 @@ class DapPreferencesStore(private val context: Context) {
     val customLrcUris: Flow<Map<String, String>> = context.dapDataStore.data.map { prefs ->
         val raw = prefs[Keys.TRACK_LRC_URIS_JSON] ?: return@map emptyMap()
         decodeStringMap(raw)
+    }
+
+    val lastPlaybackState: Flow<LastPlaybackState> = context.dapDataStore.data.map { prefs ->
+        val repeat = prefs[Keys.LAST_REPEAT_MODE]?.let { name ->
+            runCatching { RepeatMode.valueOf(name) }.getOrNull()
+        } ?: RepeatMode.ALL
+        LastPlaybackState(
+            trackId = prefs[Keys.LAST_TRACK_ID] ?: "",
+            trackUri = prefs[Keys.LAST_TRACK_URI] ?: "",
+            positionMs = (prefs[Keys.LAST_POSITION_MS] ?: 0L).coerceAtLeast(0L),
+            shuffleEnabled = prefs[Keys.LAST_SHUFFLE] ?: false,
+            repeatMode = repeat,
+        )
     }
 
     suspend fun setThemeMode(mode: DapThemeMode) {
@@ -256,6 +284,16 @@ class DapPreferencesStore(private val context: Context) {
     suspend fun saveCustomLrcUris(map: Map<String, String>) {
         context.dapDataStore.edit {
             it[Keys.TRACK_LRC_URIS_JSON] = encodeStringMap(map)
+        }
+    }
+
+    suspend fun saveLastPlaybackState(state: LastPlaybackState) {
+        context.dapDataStore.edit {
+            it[Keys.LAST_TRACK_ID] = state.trackId
+            it[Keys.LAST_TRACK_URI] = state.trackUri
+            it[Keys.LAST_POSITION_MS] = state.positionMs.coerceAtLeast(0L)
+            it[Keys.LAST_SHUFFLE] = state.shuffleEnabled
+            it[Keys.LAST_REPEAT_MODE] = state.repeatMode.name
         }
     }
 

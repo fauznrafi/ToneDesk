@@ -126,12 +126,21 @@ class LocalAudioEngine(
         }
     }
 
-    fun loadAndPlay(track: TrackItem, autoPlay: Boolean) {
+    fun loadAndPlay(
+        track: TrackItem,
+        autoPlay: Boolean,
+        initialPositionMs: Long = 0L,
+    ) {
         stopAll()
         currentTrack = track
+        val clampedInitial = initialPositionMs.coerceAtLeast(0L)
 
         if (track.source == TrackSource.DEMO || track.contentUri == null) {
-            demoPositionMs = 0L
+            demoPositionMs = if (track.durationMs > 0L) {
+                clampedInitial.coerceIn(0L, track.durationMs)
+            } else {
+                clampedInitial
+            }
             demoLastTickMs = System.currentTimeMillis()
             demoPlaying = autoPlay
             if (autoPlay) startDemoSynth(track.id)
@@ -150,6 +159,11 @@ class LocalAudioEngine(
                 setOnPreparedListener { mp ->
                     isPrepared = true
                     attachEqualizer(mp.audioSessionId)
+                    if (clampedInitial > 0L) {
+                        val maxDur = mp.duration.takeIf { it > 0 }?.toLong() ?: track.durationMs
+                        val seekTarget = if (maxDur > 0L) clampedInitial.coerceIn(0L, maxDur) else clampedInitial
+                        runCatching { mp.seekTo(seekTarget.toInt()) }
+                    }
                     if (autoPlay) {
                         if (pendingSoftRampIn) {
                             pendingSoftRampIn = false

@@ -1,8 +1,13 @@
 package com.example
 
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -36,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.media.LocalLibraryRepository
 import com.example.model.DapTab
 import com.example.model.TrackClickBehavior
+import com.example.system.LockScreenController
 import com.example.ui.components.DapBottomDock
 import com.example.ui.components.DapStatusBar
 import com.example.ui.components.LibraryFoldersDialog
@@ -54,6 +60,7 @@ import com.example.viewmodel.ToneDeskViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ToneDeskViewModel by viewModels()
+    private var screenReceiver: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,17 +77,28 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        screenReceiver = LockScreenController.registerScreenStateReceiver(this)
+        handleLockScreenIntent(intent)
+
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-            LaunchedEffect(state.preferences.fullScreenImmersive) {
+            val lockScreenShowing = state.isLockScreenVisible && state.preferences.lockScreenModeEnabled
+            LaunchedEffect(state.preferences.fullScreenImmersive, lockScreenShowing) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (state.preferences.fullScreenImmersive) {
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    controller.show(WindowInsetsCompat.Type.systemBars())
+                when {
+                    state.preferences.fullScreenImmersive -> {
+                        controller.hide(WindowInsetsCompat.Type.systemBars())
+                    }
+                    lockScreenShowing -> {
+                        controller.hide(WindowInsetsCompat.Type.statusBars())
+                        controller.show(WindowInsetsCompat.Type.navigationBars())
+                    }
+                    else -> {
+                        controller.show(WindowInsetsCompat.Type.systemBars())
+                    }
                 }
             }
 
@@ -110,6 +128,22 @@ class MainActivity : ComponentActivity() {
             ) { granted ->
                 viewModel.refreshPermissionsAndState()
                 if (granted) viewModel.scanLibrary()
+            }
+
+            val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { /* User decision respected; media controls show once granted */ }
+
+            LaunchedEffect(Unit) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
             }
 
             val openAudioFileLauncher = rememberLauncherForActivityResult(
@@ -163,10 +197,47 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLockScreenIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshPermissionsAndState()
         viewModel.loadInstalledApps()
+        if (LockScreenController.isLockScreenModeEnabled(this) &&
+            (LockScreenController.lockScreenRequested.value ||
+                LockScreenController.isDeviceKeyguardLocked(this))
+        ) {
+            viewModel.openLockScreen()
+        }
+    }
+
+    override fun onPause() {
+        viewModel.savePlaybackSnapshot()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        viewModel.savePlaybackSnapshot()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        LockScreenController.unregisterScreenStateReceiver(this, screenReceiver)
+        screenReceiver = null
+        super.onDestroy()
+    }
+
+    private fun handleLockScreenIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(LockScreenController.EXTRA_OPEN_LOCK_SCREEN, false) == true &&
+            LockScreenController.isLockScreenModeEnabled(this)
+        ) {
+            LockScreenController.requestLockScreen()
+            viewModel.openLockScreen()
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
