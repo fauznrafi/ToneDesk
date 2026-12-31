@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,6 +10,7 @@ import com.example.lyrics.OnlineLyricsClient
 import com.example.media.LocalAudioEngine
 import com.example.media.LocalLibraryRepository
 import com.example.media.MediaSessionBridge
+import com.example.media.PlaybackServiceBridge
 import com.example.media.SignalPathMonitor
 import com.example.model.AlbumGroup
 import com.example.model.ArtistGroup
@@ -33,16 +35,21 @@ import com.example.model.TrackSortOption
 import com.example.model.TrackSource
 import com.example.system.AppLauncherRepository
 import com.example.system.DapPreferencesStore
+import com.example.system.LastPlaybackState
+import com.example.system.LockScreenController
 import com.example.system.SilentDapManager
 import com.example.system.SystemStatusMonitor
 import com.example.ui.theme.DapThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -226,6 +233,19 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     private var wasUsbDacConnected: Boolean = false
     private var lastScannedSafUris: Set<String> = emptySet()
 
+    // Cold-start playback restoration state
+    private var savedPlaybackToRestore: LastPlaybackState? = null
+    private var hasLoadedSavedPlayback: Boolean = false
+    private var hasRestoredTrackFromLibrary: Boolean = false
+    private var hasUserInteractedWithPlayback: Boolean = false
+    private var lastObservedQueueEndBehavior: QueueEndBehavior? = null
+
+    // Notification artwork & throttle caches
+    private var cachedNotifTrackId: String? = null
+    private var cachedNotifArtwork: Bitmap? = null
+    private var lastNotifSyncMs: Long = 0L
+    private var lastSnapshotSaveMs: Long = 0L
+
     init {
         val demos = LocalLibraryRepository.createDemoTracks()
         _uiState.update {
@@ -236,11 +256,8 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 eqBands = audioEngine.getEqBands(),
             )
         }
-        demos.firstOrNull()?.let { initial ->
-            audioEngine.loadAndPlay(initial, autoPlay = false)
-            loadLyricsFor(initial)
-        }
 
+        registerPlaybackServiceCallbacks()
         signalMonitor.start()
         observeSystemStatus()
         observePreferences()
@@ -248,10 +265,105 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         observeCustomLrcUris()
         observeSignalPath()
         observeExternalSession()
+        observeLockScreenRequests()
         startPlaybackPositionTicker()
+
+        viewModelScope.launch {
+            val saved = preferencesStore.lastPlaybackState.first()
+            savedPlaybackToRestore = saved
+            hasLoadedSavedPlayback = true
+            _uiState.update {
+                it.copy(
+                    shuffleEnabled = saved.shuffleEnabled,
+                    repeatMode = saved.repeatMode,
+                )
+            }
+            val savedIsDemo = saved.trackId.startsWith("demo_")
+            val savedIsEmpty = saved.trackId.isBlank() && saved.trackUri.isBlank()
+            val canScanLocal = LocalLibraryRepository.hasAudioPermission(ctx)
+            val prefs = preferencesStore.preferences.first()
+            val hasSafFolders = prefs.whitelistFolderUris.isNotEmpty()
+
+            if (!hasUserInteractedWithPlayback) {
+                when {
+                    savedIsDemo -> {
+                        val target = demos.firstOrNull { it.id == saved.trackId } ?: demos.firstOrNull()
+                        hasRestoredTrackFromLibrary = true
+                        target?.let {
+                            selectTrack(
+                                track = it,
+                                autoPlay = false,
+                                stayOnCurrentTab = true,
+                                initialPositionMs = saved.positionMs,
+                                persistSnapshot = false,
+                            )
+                        }
+                    }
+                    savedIsEmpty && !canScanLocal && !hasSafFolders -> {
+                        demos.firstOrNull()?.let {
+                            selectTrack(
+                                track = it,
+                                autoPlay = false,
+                                stayOnCurrentTab = true,
+                                initialPositionMs = 0L,
+                                persistSnapshot = false,
+                            )
+                        }
+                    }
+                    !savedIsEmpty && !canScanLocal && !hasSafFolders -> {
+                        // Local audio permission missing; fall back cleanly to demo until granted
+                        demos.firstOrNull()?.let {
+                            selectTrack(
+                                track = it,
+                                autoPlay = false,
+                                stayOnCurrentTab = true,
+                                initialPositionMs = 0L,
+                                persistSnapshot = false,
+                            )
+                        }
+                    }
+                    // Otherwise wait for scanLibrary() to resolve the exact saved local/SAF track
+                }
+            }
+        }
 
         refreshPermissionsAndState()
         loadInstalledApps()
+    }
+
+    private fun registerPlaybackServiceCallbacks() {
+        PlaybackServiceBridge.onPlay = {
+            viewModelScope.launch {
+                if (!_uiState.value.isPlaying) togglePlayPause()
+            }
+        }
+        PlaybackServiceBridge.onPause = {
+            viewModelScope.launch {
+                if (_uiState.value.isPlaying) togglePlayPause()
+            }
+        }
+        PlaybackServiceBridge.onTogglePlayPause = {
+            viewModelScope.launch { togglePlayPause() }
+        }
+        PlaybackServiceBridge.onNext = {
+            viewModelScope.launch { playNext() }
+        }
+        PlaybackServiceBridge.onPrevious = {
+            viewModelScope.launch { playPrevious() }
+        }
+        PlaybackServiceBridge.onSeekTo = { positionMs ->
+            viewModelScope.launch { seekTo(positionMs) }
+        }
+    }
+
+    private fun observeLockScreenRequests() {
+        viewModelScope.launch {
+            LockScreenController.lockScreenRequested.collect { requested ->
+                if (requested && _uiState.value.preferences.lockScreenModeEnabled) {
+                    _uiState.update { it.copy(isLockScreenVisible = true) }
+                }
+            }
+        }
     }
 
     fun refreshPermissionsAndState() {
@@ -277,33 +389,88 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     fun scanLibrary() {
         viewModelScope.launch {
             _uiState.update { it.copy(isScanningLibrary = true) }
+            if (!hasLoadedSavedPlayback) {
+                savedPlaybackToRestore = preferencesStore.lastPlaybackState.first()
+                hasLoadedSavedPlayback = true
+                savedPlaybackToRestore?.let { saved ->
+                    _uiState.update {
+                        it.copy(
+                            shuffleEnabled = saved.shuffleEnabled,
+                            repeatMode = saved.repeatMode,
+                        )
+                    }
+                }
+            }
             val safUris = _uiState.value.preferences.whitelistFolderUris
             lastScannedSafUris = safUris
             val mediaTracks = LocalLibraryRepository.scanDeviceLibrary(ctx)
             val safScanned = LocalLibraryRepository.scanSafTreeFolders(ctx, safUris)
             var trackToSelect: TrackItem? = null
+            var restorePosMs = 0L
+            val saved = savedPlaybackToRestore
+
             _uiState.update { state ->
-                val switchToFirst = state.libraryTracks.isEmpty() &&
-                    state.safTracks.isEmpty() &&
-                    (mediaTracks.isNotEmpty() || safScanned.isNotEmpty()) &&
-                    !state.isExternalSessionActive &&
-                    state.currentTrack?.source == TrackSource.DEMO
                 val updated = state.copy(
                     libraryTracks = mediaTracks,
                     safTracks = safScanned,
                     isScanningLibrary = false,
                     hasAudioPermission = LocalLibraryRepository.hasAudioPermission(ctx),
                 )
-                if (switchToFirst) {
+
+                val shouldRestore = !hasRestoredTrackFromLibrary &&
+                    !hasUserInteractedWithPlayback &&
+                    !state.isExternalSessionActive
+
+                if (shouldRestore) {
+                    val candidates = updated.allAvailableTracks
+                    val matched = if (saved != null && (saved.trackId.isNotBlank() || saved.trackUri.isNotBlank())) {
+                        candidates.firstOrNull { it.id == saved.trackId }
+                            ?: saved.trackUri.takeIf { it.isNotBlank() }?.let { uriStr ->
+                                candidates.firstOrNull { it.contentUri?.toString() == uriStr }
+                            }
+                    } else {
+                        null
+                    }
+
+                    if (matched != null) {
+                        hasRestoredTrackFromLibrary = true
+                        trackToSelect = matched
+                        restorePosMs = saved?.positionMs ?: 0L
+                    } else if (candidates.isNotEmpty()) {
+                        // Only fall back to the first track if we already tried scanning SAF folders (if any)
+                        val safExpectedAndEmpty = safUris.isNotEmpty() && safScanned.isEmpty()
+                        if (!safExpectedAndEmpty || mediaTracks.isNotEmpty()) {
+                            hasRestoredTrackFromLibrary = true
+                            val fallback = candidates.first()
+                            if (state.currentTrack?.id != fallback.id || state.currentTrack?.source == TrackSource.DEMO) {
+                                trackToSelect = fallback
+                                restorePosMs = 0L
+                            }
+                        }
+                    }
+                } else if (state.libraryTracks.isEmpty() &&
+                    state.safTracks.isEmpty() &&
+                    (mediaTracks.isNotEmpty() || safScanned.isNotEmpty()) &&
+                    !state.isExternalSessionActive &&
+                    state.currentTrack?.source == TrackSource.DEMO &&
+                    !hasUserInteractedWithPlayback
+                ) {
                     val first = updated.allAvailableTracks.firstOrNull()
                     if (first != null && first.source != TrackSource.DEMO) {
                         trackToSelect = first
+                        restorePosMs = 0L
                     }
                 }
                 updated
             }
-            trackToSelect?.let { first ->
-                selectTrack(first, autoPlay = false, stayOnCurrentTab = true)
+            trackToSelect?.let { chosen ->
+                selectTrack(
+                    track = chosen,
+                    autoPlay = false,
+                    stayOnCurrentTab = true,
+                    initialPositionMs = restorePosMs,
+                    persistSnapshot = false,
+                )
             }
             val visibleCount = _uiState.value.allAvailableTracks.size
             if (_uiState.value.preferences.hasWhitelistFolders) {
@@ -479,10 +646,12 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
 
     fun openLockScreen() {
         if (!_uiState.value.preferences.lockScreenModeEnabled) return
+        LockScreenController.requestLockScreen()
         _uiState.update { it.copy(isLockScreenVisible = true) }
     }
 
     fun dismissLockScreen() {
+        LockScreenController.clearLockScreenRequest()
         _uiState.update { it.copy(isLockScreenVisible = false) }
     }
 
@@ -510,7 +679,12 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         track: TrackItem,
         autoPlay: Boolean = true,
         stayOnCurrentTab: Boolean = false,
+        initialPositionMs: Long = 0L,
+        persistSnapshot: Boolean = true,
     ) {
+        if (autoPlay || persistSnapshot) {
+            hasUserInteractedWithPlayback = true
+        }
         val blockedBySpeakerGuard = autoPlay &&
             !_uiState.value.preferences.allowSpeakerPlayback &&
             !_uiState.value.signalPath.isExternalOutput
@@ -520,19 +694,29 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             showBanner("Speaker playback blocked · Connect IEM, BT, or USB DAC")
         }
 
+        val clampedInitial = if (track.durationMs > 0L) {
+            initialPositionMs.coerceIn(0L, track.durationMs)
+        } else {
+            initialPositionMs.coerceAtLeast(0L)
+        }
+
         _uiState.update {
             it.copy(
                 currentTrack = track,
                 isExternalSessionActive = false,
                 externalAppLabel = null,
                 durationMs = track.durationMs,
-                positionMs = 0L,
+                positionMs = clampedInitial,
                 isPlaying = effectiveAutoPlay,
                 activeTab = if (stayOnCurrentTab) it.activeTab else null,
             )
         }
-        audioEngine.loadAndPlay(track, autoPlay = effectiveAutoPlay)
+        audioEngine.loadAndPlay(track, autoPlay = effectiveAutoPlay, initialPositionMs = clampedInitial)
         loadLyricsFor(track)
+        syncMediaNotification(startServiceIfStopped = effectiveAutoPlay)
+        if (persistSnapshot) {
+            savePlaybackSnapshot()
+        }
 
         if (track.source == TrackSource.LOCAL && track.contentUri != null) {
             viewModelScope.launch {
@@ -542,11 +726,15 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                         state.copy(currentTrack = inspected)
                     } else state
                 }
+                if (_uiState.value.currentTrack?.id == inspected.id) {
+                    syncMediaNotification(startServiceIfStopped = false)
+                }
             }
         }
     }
 
     fun togglePlayPause() {
+        hasUserInteractedWithPlayback = true
         if (_uiState.value.isExternalSessionActive) {
             MediaSessionBridge.playPause()
             return
@@ -554,7 +742,10 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         val currentlyPlaying = audioEngine.isPlaying()
         if (currentlyPlaying) {
             audioEngine.pause()
-            _uiState.update { it.copy(isPlaying = false) }
+            val pos = audioEngine.getPositionMs()
+            _uiState.update { it.copy(isPlaying = false, positionMs = pos) }
+            savePlaybackSnapshot()
+            syncMediaNotification(startServiceIfStopped = false)
         } else {
             if (!_uiState.value.preferences.allowSpeakerPlayback &&
                 !_uiState.value.signalPath.isExternalOutput
@@ -566,11 +757,13 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             if (current != null) {
                 audioEngine.play()
                 _uiState.update { it.copy(isPlaying = true) }
+                syncMediaNotification(startServiceIfStopped = true)
             }
         }
     }
 
     fun playNext() {
+        hasUserInteractedWithPlayback = true
         if (_uiState.value.isExternalSessionActive) {
             MediaSessionBridge.skipNext()
             return
@@ -596,6 +789,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun playPrevious() {
+        hasUserInteractedWithPlayback = true
         if (_uiState.value.isExternalSessionActive) {
             MediaSessionBridge.skipPrevious()
             return
@@ -613,6 +807,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun seekTo(positionMs: Long) {
+        hasUserInteractedWithPlayback = true
         val clamped = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(1L))
         if (_uiState.value.isExternalSessionActive) {
             MediaSessionBridge.seekTo(clamped)
@@ -621,13 +816,18 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         }
         audioEngine.seekTo(clamped)
         _uiState.update { it.copy(positionMs = clamped) }
+        savePlaybackSnapshot()
+        syncMediaNotification(startServiceIfStopped = false)
     }
 
     fun toggleShuffle() {
+        hasUserInteractedWithPlayback = true
         _uiState.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        savePlaybackSnapshot()
     }
 
     fun cycleRepeatMode() {
+        hasUserInteractedWithPlayback = true
         _uiState.update { state ->
             val next = when (state.repeatMode) {
                 RepeatMode.OFF -> RepeatMode.ALL
@@ -635,6 +835,73 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 RepeatMode.ONE -> RepeatMode.OFF
             }
             state.copy(repeatMode = next)
+        }
+        savePlaybackSnapshot()
+    }
+
+    fun savePlaybackSnapshot() {
+        val state = _uiState.value
+        if (state.isExternalSessionActive) return
+        val track = state.currentTrack ?: return
+        val pos = if (state.isPlaying) {
+            audioEngine.getPositionMs().takeIf { it >= 0L } ?: state.positionMs
+        } else {
+            state.positionMs
+        }
+        val snapshot = LastPlaybackState(
+            trackId = track.id,
+            trackUri = track.contentUri?.toString().orEmpty(),
+            positionMs = pos.coerceAtLeast(0L),
+            shuffleEnabled = state.shuffleEnabled,
+            repeatMode = state.repeatMode,
+        )
+        savedPlaybackToRestore = snapshot
+        viewModelScope.launch {
+            preferencesStore.saveLastPlaybackState(snapshot)
+        }
+    }
+
+    private fun syncMediaNotification(startServiceIfStopped: Boolean = false) {
+        val state = _uiState.value
+        if (state.isExternalSessionActive) return
+        val track = state.currentTrack ?: return
+        val isPlaying = state.isPlaying
+        val posMs = if (isPlaying) audioEngine.getPositionMs() else state.positionMs
+        val durMs = state.durationMs.coerceAtLeast(track.durationMs)
+        lastNotifSyncMs = System.currentTimeMillis()
+
+        if (cachedNotifTrackId == track.id && cachedNotifArtwork?.isRecycled != true) {
+            PlaybackServiceBridge.update(
+                context = ctx,
+                track = track,
+                isPlaying = isPlaying,
+                positionMs = posMs,
+                durationMs = durMs,
+                artwork = cachedNotifArtwork,
+                startServiceIfStopped = startServiceIfStopped,
+            )
+            return
+        }
+
+        val targetId = track.id
+        viewModelScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                PlaybackServiceBridge.loadScaledArtwork(ctx, track)
+            }
+            val latest = _uiState.value
+            if (!latest.isExternalSessionActive && latest.currentTrack?.id == targetId) {
+                cachedNotifTrackId = targetId
+                cachedNotifArtwork = bitmap
+                PlaybackServiceBridge.update(
+                    context = ctx,
+                    track = latest.currentTrack,
+                    isPlaying = latest.isPlaying,
+                    positionMs = if (latest.isPlaying) audioEngine.getPositionMs() else latest.positionMs,
+                    durationMs = latest.durationMs.coerceAtLeast(track.durationMs),
+                    artwork = bitmap,
+                    startServiceIfStopped = startServiceIfStopped || latest.isPlaying,
+                )
+            }
         }
     }
 
@@ -770,6 +1037,8 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             } else {
                 audioEngine.pause()
                 _uiState.update { it.copy(isPlaying = false) }
+                savePlaybackSnapshot()
+                syncMediaNotification(startServiceIfStopped = false)
             }
             showBanner("Paused · Speaker playback disabled")
         }
@@ -878,7 +1147,9 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             QueueEndBehavior.STOP -> RepeatMode.OFF
             QueueEndBehavior.REPEAT_LIST -> RepeatMode.ALL
         }
+        lastObservedQueueEndBehavior = behavior
         _uiState.update { it.copy(repeatMode = syncedRepeat) }
+        savePlaybackSnapshot()
         viewModelScope.launch { preferencesStore.setQueueEndBehavior(behavior) }
     }
 
@@ -1125,11 +1396,18 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     audioEngine.setSafetyCapMultiplier(prefs.bitPerfectMaxSafeVolumePercent / 100f)
                 }
                 audioEngine.applyAllBands(prefs.eqBandsDb)
+                val queueBehaviorChanged = lastObservedQueueEndBehavior != null &&
+                    lastObservedQueueEndBehavior != prefs.queueEndBehavior
+                lastObservedQueueEndBehavior = prefs.queueEndBehavior
                 _uiState.update {
-                    val syncedRepeat = when {
-                        it.repeatMode == RepeatMode.ONE -> RepeatMode.ONE
-                        prefs.queueEndBehavior == QueueEndBehavior.STOP -> RepeatMode.OFF
-                        else -> RepeatMode.ALL
+                    val syncedRepeat = if (queueBehaviorChanged) {
+                        when {
+                            it.repeatMode == RepeatMode.ONE -> RepeatMode.ONE
+                            prefs.queueEndBehavior == QueueEndBehavior.STOP -> RepeatMode.OFF
+                            else -> RepeatMode.ALL
+                        }
+                    } else {
+                        it.repeatMode
                     }
                     it.copy(
                         preferences = prefs,
@@ -1185,6 +1463,8 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         audioEngine.pause()
                         _uiState.update { it.copy(isPlaying = false) }
+                        savePlaybackSnapshot()
+                        syncMediaNotification(startServiceIfStopped = false)
                     }
                     showBanner("Paused · External audio output disconnected")
                 }
@@ -1253,10 +1533,18 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             while (isActive) {
                 val state = _uiState.value
+                val now = System.currentTimeMillis()
                 if (!state.isExternalSessionActive && state.isPlaying) {
                     val pos = audioEngine.getPositionMs()
                     if (pos != state.positionMs) {
                         _uiState.update { it.copy(positionMs = pos) }
+                    }
+                    if (now - lastNotifSyncMs >= 1000L) {
+                        syncMediaNotification(startServiceIfStopped = false)
+                    }
+                    if (now - lastSnapshotSaveMs >= 3000L) {
+                        lastSnapshotSaveMs = now
+                        savePlaybackSnapshot()
                     }
                 } else if (state.isExternalSessionActive && state.isPlaying) {
                     val livePos = MediaSessionBridge.getCurrentPositionMs()
@@ -1264,12 +1552,23 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                         _uiState.update { it.copy(positionMs = livePos) }
                     }
                 }
+                LockScreenController.syncModeAndPlayback(
+                    context = ctx,
+                    lockScreenModeEnabled = state.preferences.lockScreenModeEnabled,
+                    isAudioActive = state.isPlaying,
+                )
                 delay(250L)
             }
         }
     }
 
     override fun onCleared() {
+        PlaybackServiceBridge.onPlay = null
+        PlaybackServiceBridge.onPause = null
+        PlaybackServiceBridge.onTogglePlayPause = null
+        PlaybackServiceBridge.onNext = null
+        PlaybackServiceBridge.onPrevious = null
+        PlaybackServiceBridge.onSeekTo = null
         signalMonitor.stop()
         audioEngine.release()
         super.onCleared()

@@ -1,5 +1,6 @@
 package com.example.media
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationManagerCompat
 import com.example.model.ExternalSessionState
+import com.example.system.LockScreenController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 class ToneNotificationListenerService : NotificationListenerService() {
 
     private var sessionManager: MediaSessionManager? = null
+    private var screenReceiver: BroadcastReceiver? = null
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         MediaSessionBridge.onControllersUpdated(this, controllers.orEmpty())
     }
@@ -33,6 +36,9 @@ class ToneNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         MediaSessionBridge.setListenerConnected(true)
+        if (screenReceiver == null) {
+            screenReceiver = LockScreenController.registerScreenStateReceiver(this)
+        }
         sessionManager = getSystemService(MediaSessionManager::class.java)
         val component = ComponentName(this, ToneNotificationListenerService::class.java)
         runCatching {
@@ -43,6 +49,8 @@ class ToneNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        LockScreenController.unregisterScreenStateReceiver(this, screenReceiver)
+        screenReceiver = null
         runCatching {
             sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
         }
