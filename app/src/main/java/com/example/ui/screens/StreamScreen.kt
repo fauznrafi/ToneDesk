@@ -25,11 +25,14 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -37,6 +40,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -66,6 +70,8 @@ fun StreamScreen(
     onOpenMediaListenerSettings: () -> Unit,
     onSearchChange: (String) -> Unit,
     onLaunchApp: (String) -> Unit,
+    onDisconnectExternal: () -> Unit = {},
+    onReconnectExternal: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BackHandler { onBack() }
@@ -154,8 +160,12 @@ fun StreamScreen(
                                 )
                             }
                             FormatBadge(
-                                text = if (state.isMediaListenerGranted) "CONNECTED" else "SETUP",
-                                accent = state.isMediaListenerGranted,
+                                text = when {
+                                    !state.isMediaListenerGranted -> "SETUP"
+                                    state.isExternalBridgeDisconnected -> "DISCONNECTED"
+                                    else -> "CONNECTED"
+                                },
+                                accent = state.isMediaListenerGranted && !state.isExternalBridgeDisconnected,
                             )
                         }
 
@@ -184,6 +194,34 @@ fun StreamScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             }
+                        } else if (state.isExternalBridgeDisconnected) {
+                            Text(
+                                text = stringResource(R.string.stream_disconnected_desc),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = onReconnectExternal,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, toneColors.activeAccent.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("stream_reconnect_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Link,
+                                    contentDescription = null,
+                                    tint = toneColors.activeAccent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.stream_reconnect),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = toneColors.activeAccent,
+                                )
+                            }
                         } else if (state.isExternalSessionActive && state.currentTrack != null) {
                             Text(
                                 text = "${state.externalAppLabel ?: "External App"} — ${state.currentTrack.title}",
@@ -199,6 +237,28 @@ fun StreamScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = onDisconnectExternal,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(0.75.dp, toneColors.activeAccent.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("stream_disconnect_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LinkOff,
+                                    contentDescription = stringResource(R.string.cd_disconnect_external),
+                                    tint = toneColors.activeAccent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.stream_disconnect),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = toneColors.activeAccent,
+                                )
+                            }
                         } else {
                             Text(
                                 text = stringResource(R.string.stream_no_session),

@@ -77,6 +77,7 @@ data class ToneDeskUiState(
     val isDndPolicyGranted: Boolean = false,
     val isSilentDapActive: Boolean = false,
     val isExternalSessionActive: Boolean = false,
+    val isExternalBridgeDisconnected: Boolean = false,
     val externalAppLabel: String? = null,
     val isScanningLibrary: Boolean = false,
     val currentTrack: TrackItem? = null,
@@ -1472,6 +1473,68 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun disconnectExternalSession() {
+        MediaSessionBridge.disconnect()
+        _uiState.update {
+            it.copy(
+                isExternalBridgeDisconnected = true,
+                isExternalSessionActive = false,
+                externalAppLabel = null,
+                isPlaying = false,
+            )
+        }
+        restoreLastLocalTrackPaused(announce = "Switched back to local player")
+    }
+
+    fun reconnectExternalSession() {
+        MediaSessionBridge.reconnect(ctx)
+        _uiState.update { it.copy(isExternalBridgeDisconnected = false) }
+        showBanner("Media bridge reconnected")
+    }
+
+    private fun restoreLastLocalTrackPaused(announce: String? = null) {
+        viewModelScope.launch {
+            val saved = savedPlaybackToRestore ?: preferencesStore.lastPlaybackState.first()
+            val candidates = _uiState.value.allAvailableTracks
+            val matched = if (saved.trackId.isNotBlank() || saved.trackUri.isNotBlank()) {
+                candidates.firstOrNull { it.id == saved.trackId }
+                    ?: saved.trackUri.takeIf { it.isNotBlank() }?.let { uriStr ->
+                        candidates.firstOrNull { it.contentUri?.toString() == uriStr }
+                    }
+            } else {
+                null
+            }
+            val target = matched ?: candidates.firstOrNull() ?: _uiState.value.demoTracks.firstOrNull()
+            val restorePosMs = if (matched != null) saved.positionMs else 0L
+
+            if (target != null) {
+                selectTrack(
+                    track = target,
+                    autoPlay = false,
+                    stayOnCurrentTab = true,
+                    initialPositionMs = restorePosMs,
+                    persistSnapshot = false,
+                )
+                // Re-promote ToneDesk's own MediaSession so Android treats local player as primary again
+                syncMediaNotification(startServiceIfStopped = true)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isExternalSessionActive = false,
+                        externalAppLabel = null,
+                        currentTrack = null,
+                        durationMs = 0L,
+                        positionMs = 0L,
+                        isPlaying = false,
+                    )
+                }
+            }
+            if (!announce.isNullOrBlank()) {
+                showBanner(announce)
+            }
+        }
+    }
+
     private fun observeExternalSession() {
         viewModelScope.launch {
             MediaSessionBridge.isPermissionGranted.collect { granted ->
@@ -1479,8 +1542,17 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
+            MediaSessionBridge.isManuallyDisconnected.collect { disconnected ->
+                _uiState.update { it.copy(isExternalBridgeDisconnected = disconnected) }
+            }
+        }
+        viewModelScope.launch {
             MediaSessionBridge.sessionState.collect { ext ->
                 if (ext.isActive && ext.title.isNotBlank()) {
+                    if (!_uiState.value.isExternalSessionActive) {
+                        // Preserve exact local track & position before external app takes over
+                        savePlaybackSnapshot()
+                    }
                     if (ext.isPlaying && audioEngine.isPlaying()) {
                         audioEngine.pause()
                     }
@@ -1512,18 +1584,14 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                         loadLyricsFor(streamTrack)
                     }
                 } else if (_uiState.value.isExternalSessionActive) {
-                    val fallback = activeQueue().firstOrNull()
                     _uiState.update {
                         it.copy(
                             isExternalSessionActive = false,
                             externalAppLabel = null,
-                            currentTrack = fallback,
-                            durationMs = fallback?.durationMs ?: 0L,
-                            positionMs = 0L,
                             isPlaying = false,
                         )
                     }
-                    fallback?.let { loadLyricsFor(it) }
+                    restoreLastLocalTrackPaused()
                 }
             }
         }

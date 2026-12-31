@@ -11,8 +11,7 @@
     <!-- Silent DAP Mode (Do Not Disturb via NotificationManager) -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
 
-    <!-- Optional playback stability when displaying full-bleed lock screen -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Audio session routing & EQ controls -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <!-- Online synced lyrics (LRCLIB) and remote album artwork URIs -->
@@ -56,7 +55,6 @@
             android:showWhenLocked="true"
             android:stateNotNeeded="true"
             android:theme="@style/Theme.MyApplication"
-            android:turnScreenOn="true"
             android:windowSoftInputMode="adjustResize">
 
             <!-- Standard app drawer launcher -->

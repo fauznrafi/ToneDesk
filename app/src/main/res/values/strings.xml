@@ -84,6 +84,10 @@
     <string name="stream_enable_listener">Enable Media Bridge</string>
     <string name="stream_active_session">Active Session</string>
     <string name="stream_no_session">No external player active</string>
+    <string name="stream_disconnect">Disconnect</string>
+    <string name="stream_reconnect">Reconnect</string>
+    <string name="stream_disconnected_desc">Disconnected from external apps. Local ToneDesk player is active.</string>
+    <string name="cd_disconnect_external">Disconnect external media session</string>
     <string name="stream_music_apps">Audio Apps</string>
     <string name="stream_all_apps">All Apps</string>
     <string name="stream_search_hint">Filter apps...</string>

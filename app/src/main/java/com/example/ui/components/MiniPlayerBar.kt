@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SkipNext
@@ -52,6 +53,8 @@ fun MiniPlayerBar(
     onPrevious: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
+    isExternalSession: Boolean = false,
+    onDisconnect: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val toneColors = LocalToneColors.current
@@ -83,7 +86,7 @@ fun MiniPlayerBar(
                 .fillMaxWidth()
                 .height(62.dp)
                 .clickable(onClick = onOpenPlayer)
-                .padding(start = 16.dp, end = 4.dp),
+                .padding(start = if (isExternalSession) 12.dp else 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -157,6 +160,20 @@ fun MiniPlayerBar(
                     tint = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.size(22.dp),
                 )
+            }
+
+            if (isExternalSession && onDisconnect != null) {
+                IconButton(
+                    onClick = onDisconnect,
+                    modifier = Modifier.testTag("mini_player_disconnect"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.LinkOff,
+                        contentDescription = stringResource(R.string.cd_disconnect_external),
+                        tint = toneColors.activeAccent,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
             }
         }
         HorizontalDivider(thickness = 0.5.dp, color = toneColors.hairline.copy(alpha = 0.5f))

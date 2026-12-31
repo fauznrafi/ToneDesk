@@ -1,11 +1,13 @@
 package com.example.system
 
+import android.app.Activity
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.view.WindowManager
 import com.example.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -69,6 +71,50 @@ object LockScreenController {
     }
 
     /**
+     * Dismisses the Android system keyguard before running [onUnlocked].
+     * On API 26+, uses KeyguardManager.requestDismissKeyguard so the user unlocks cleanly
+     * in a single swipe and does not encounter a second lock screen when opening other apps.
+     */
+    fun dismissKeyguardAndRun(
+        activity: Activity?,
+        onUnlocked: () -> Unit,
+        onCancelled: (() -> Unit)? = null,
+    ) {
+        if (activity == null) {
+            onUnlocked()
+            return
+        }
+        val km = activity.getSystemService(KeyguardManager::class.java)
+        if (km == null || !km.isKeyguardLocked) {
+            onUnlocked()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            km.requestDismissKeyguard(
+                activity,
+                object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        activity.runOnUiThread { onUnlocked() }
+                    }
+
+                    override fun onDismissCancelled() {
+                        activity.runOnUiThread { onCancelled?.invoke() }
+                    }
+
+                    override fun onDismissError() {
+                        activity.runOnUiThread { onCancelled?.invoke() }
+                    }
+                },
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
+            onUnlocked()
+        }
+    }
+
+    /**
      * Brings MainActivity straight to the front on top of the system lock screen
      * with EXTRA_OPEN_LOCK_SCREEN so the dedicated Lock Screen UI is already showing
      * the instant the screen illuminates.
@@ -94,16 +140,14 @@ object LockScreenController {
 
                 when (action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        // Immediately arm ToneDesk Lock Screen before the display wakes again
+                        // Arm ToneDesk Lock Screen UI state silently WITHOUT waking or turning the screen on.
+                        // The transparent Lock Screen appears only when the user manually turns the screen on.
                         requestLockScreen()
-                        if (isAudioActiveCached) {
-                            launchLockScreenActivity(safeCtx)
-                        }
                     }
 
                     Intent.ACTION_SCREEN_ON -> {
-                        // When waking up locked or with audio playing, keep Lock Screen pinned on top
-                        if (isDeviceKeyguardLocked(safeCtx) || isAudioActiveCached || _lockScreenRequested.value) {
+                        // User pressed Power to wake the screen: show ToneDesk Lock Screen over keyguard if locked.
+                        if (isDeviceKeyguardLocked(safeCtx)) {
                             requestLockScreen()
                             launchLockScreenActivity(safeCtx)
                         }

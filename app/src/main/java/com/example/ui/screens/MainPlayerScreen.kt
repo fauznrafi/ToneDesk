@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
@@ -43,6 +44,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -93,6 +95,7 @@ fun MainPlayerScreen(
     onOpenSoundTab: () -> Unit,
     onOpenLockScreen: () -> Unit,
     onOpenFullLyrics: () -> Unit,
+    onDisconnectExternal: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val track = state.currentTrack
@@ -144,7 +147,10 @@ fun MainPlayerScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    TrackTitleBlock(state = state)
+                    TrackTitleBlock(
+                        state = state,
+                        onDisconnectExternal = onDisconnectExternal,
+                    )
                     if (state.preferences.alwaysShowLyrics) {
                         Spacer(modifier = Modifier.height(18.dp))
                         InlineSyncedLyrics(
@@ -206,7 +212,10 @@ fun MainPlayerScreen(
 
                 Spacer(modifier = if (useScroll) Modifier.height(14.dp) else Modifier.weight(0.9f))
 
-                TrackTitleBlock(state = state)
+                TrackTitleBlock(
+                    state = state,
+                    onDisconnectExternal = onDisconnectExternal,
+                )
 
                 if (state.preferences.alwaysShowLyrics) {
                     Spacer(modifier = if (useScroll) Modifier.height(10.dp) else Modifier.weight(0.65f))
@@ -293,9 +302,11 @@ private fun HeroAlbumArt(
 @Composable
 private fun TrackTitleBlock(
     state: ToneDeskUiState,
+    onDisconnectExternal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val track = state.currentTrack
+    val toneColors = LocalToneColors.current
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -320,7 +331,7 @@ private fun TrackTitleBlock(
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 260.dp),
+                modifier = Modifier.widthIn(max = if (state.isExternalSessionActive) 180.dp else 260.dp),
             )
             if (track != null) {
                 Spacer(modifier = Modifier.width(8.dp))
@@ -331,6 +342,42 @@ private fun TrackTitleBlock(
                         track.source.badge
                     },
                     accent = track.source == TrackSource.DEMO || state.isExternalSessionActive,
+                )
+            }
+        }
+        if (state.isExternalSessionActive) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(14.dp))
+                    .border(
+                        width = 0.6.dp,
+                        color = toneColors.activeAccent.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.65f))
+                    .clickable(onClick = onDisconnectExternal)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("main_player_disconnect_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.LinkOff,
+                    contentDescription = stringResource(R.string.cd_disconnect_external),
+                    tint = toneColors.activeAccent,
+                    modifier = Modifier.size(13.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.stream_disconnect).uppercase(),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        letterSpacing = 1.1.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = toneColors.activeAccent,
                 )
             }
         }

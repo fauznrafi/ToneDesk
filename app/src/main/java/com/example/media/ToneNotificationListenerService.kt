@@ -29,45 +29,70 @@ class ToneNotificationListenerService : NotificationListenerService() {
 
     private var sessionManager: MediaSessionManager? = null
     private var screenReceiver: BroadcastReceiver? = null
+    private var isSessionsListenerRegistered: Boolean = false
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         MediaSessionBridge.onControllersUpdated(this, controllers.orEmpty())
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        MediaSessionBridge.attachService(this)
         MediaSessionBridge.setListenerConnected(true)
         if (screenReceiver == null) {
             screenReceiver = LockScreenController.registerScreenStateReceiver(this)
         }
         sessionManager = getSystemService(MediaSessionManager::class.java)
-        val component = ComponentName(this, ToneNotificationListenerService::class.java)
-        runCatching {
-            sessionManager?.addOnActiveSessionsChangedListener(sessionsListener, component)
-            val current = sessionManager?.getActiveSessions(component).orEmpty()
-            MediaSessionBridge.onControllersUpdated(this, current)
+        if (!MediaSessionBridge.isManuallyDisconnected.value) {
+            resumeSessionsListener()
         }
     }
 
     override fun onListenerDisconnected() {
+        pauseSessionsListener()
+        MediaSessionBridge.detachService(this)
         LockScreenController.unregisterScreenStateReceiver(this, screenReceiver)
         screenReceiver = null
-        runCatching {
-            sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
-        }
         MediaSessionBridge.setListenerConnected(false)
         super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (MediaSessionBridge.isManuallyDisconnected.value) return
         // Trigger lightweight refresh when media notifications update
         refreshActiveSessions()
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (MediaSessionBridge.isManuallyDisconnected.value) return
         refreshActiveSessions()
     }
 
+    internal fun pauseSessionsListener() {
+        if (isSessionsListenerRegistered) {
+            runCatching {
+                sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
+            }
+            isSessionsListenerRegistered = false
+        }
+    }
+
+    internal fun resumeSessionsListener() {
+        val manager = sessionManager ?: getSystemService(MediaSessionManager::class.java).also {
+            sessionManager = it
+        }
+        val component = ComponentName(this, ToneNotificationListenerService::class.java)
+        runCatching {
+            if (!isSessionsListenerRegistered) {
+                manager?.addOnActiveSessionsChangedListener(sessionsListener, component)
+                isSessionsListenerRegistered = true
+            }
+            val current = manager?.getActiveSessions(component).orEmpty()
+            MediaSessionBridge.onControllersUpdated(this, current)
+        }
+    }
+
     private fun refreshActiveSessions() {
+        if (MediaSessionBridge.isManuallyDisconnected.value) return
         val component = ComponentName(this, ToneNotificationListenerService::class.java)
         runCatching {
             val current = sessionManager?.getActiveSessions(component).orEmpty()
@@ -81,18 +106,24 @@ object MediaSessionBridge {
     private val _isPermissionGranted = MutableStateFlow(false)
     val isPermissionGranted: StateFlow<Boolean> = _isPermissionGranted.asStateFlow()
 
+    private val _isManuallyDisconnected = MutableStateFlow(false)
+    val isManuallyDisconnected: StateFlow<Boolean> = _isManuallyDisconnected.asStateFlow()
+
     private val _sessionState = MutableStateFlow(ExternalSessionState())
     val sessionState: StateFlow<ExternalSessionState> = _sessionState.asStateFlow()
 
     private var activeController: MediaController? = null
     private var appContext: Context? = null
+    @Volatile private var activeService: ToneNotificationListenerService? = null
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) {
+            if (_isManuallyDisconnected.value) return
             pushStateFromController(activeController)
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
+            if (_isManuallyDisconnected.value) return
             pushStateFromController(activeController)
         }
 
@@ -102,11 +133,21 @@ object MediaSessionBridge {
         }
     }
 
+    internal fun attachService(service: ToneNotificationListenerService) {
+        activeService = service
+    }
+
+    internal fun detachService(service: ToneNotificationListenerService) {
+        if (activeService === service) {
+            activeService = null
+        }
+    }
+
     fun checkPermission(context: Context): Boolean {
         val granted = NotificationManagerCompat.getEnabledListenerPackages(context)
             .contains(context.packageName)
         _isPermissionGranted.value = granted
-        if (granted) {
+        if (granted && !_isManuallyDisconnected.value) {
             runCatching {
                 val manager = context.getSystemService(MediaSessionManager::class.java)
                 val component = ComponentName(context, ToneNotificationListenerService::class.java)
@@ -131,8 +172,34 @@ object MediaSessionBridge {
         }
     }
 
+    /**
+     * Releases the active external MediaController, pauses active-session listener callbacks,
+     * and clears external session state so ToneDesk's local player regains media priority.
+     */
+    fun disconnect() {
+        _isManuallyDisconnected.value = true
+        detachController()
+        activeService?.pauseSessionsListener()
+        _sessionState.value = ExternalSessionState()
+    }
+
+    /**
+     * Resumes listening to external media sessions after a manual disconnect.
+     */
+    fun reconnect(context: Context) {
+        appContext = context.applicationContext
+        _isManuallyDisconnected.value = false
+        val service = activeService
+        if (service != null) {
+            service.resumeSessionsListener()
+        } else {
+            checkPermission(context)
+        }
+    }
+
     fun onControllersUpdated(context: Context, controllers: List<MediaController>) {
         appContext = context.applicationContext
+        if (_isManuallyDisconnected.value) return
         val external = controllers.filterNot { it.packageName == context.packageName }
         val preferred = external.firstOrNull {
             it.playbackState?.state == PlaybackState.STATE_PLAYING

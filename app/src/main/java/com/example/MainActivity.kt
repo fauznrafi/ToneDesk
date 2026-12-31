@@ -68,13 +68,9 @@ class MainActivity : ComponentActivity() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
-            setTurnScreenOn(true)
         } else {
             @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
-            )
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
         }
 
         screenReceiver = LockScreenController.registerScreenStateReceiver(this)
@@ -106,19 +102,12 @@ class MainActivity : ComponentActivity() {
                 val enabled = state.preferences.lockScreenModeEnabled
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     setShowWhenLocked(enabled)
-                    setTurnScreenOn(enabled)
                 } else {
                     @Suppress("DEPRECATION")
                     if (enabled) {
-                        window.addFlags(
-                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
-                        )
+                        window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
                     } else {
-                        window.clearFlags(
-                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
-                        )
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
                     }
                 }
             }
@@ -180,6 +169,18 @@ class MainActivity : ComponentActivity() {
                         attachLrcLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
                     },
                     onOpenLibraryFolders = { showLibraryFoldersDialog = true },
+                    onDismissLockScreen = {
+                        LockScreenController.dismissKeyguardAndRun(
+                            activity = this@MainActivity,
+                            onUnlocked = { viewModel.dismissLockScreen() },
+                        )
+                    },
+                    onLaunchExternalApp = { packageName ->
+                        LockScreenController.dismissKeyguardAndRun(
+                            activity = this@MainActivity,
+                            onUnlocked = { viewModel.launchExternalApp(packageName) },
+                        )
+                    },
                 )
 
                 if (showLibraryFoldersDialog) {
@@ -271,6 +272,8 @@ private fun ToneDeskRoot(
     onPickAudioFile: () -> Unit,
     onAttachLrcFile: () -> Unit,
     onOpenLibraryFolders: () -> Unit,
+    onDismissLockScreen: () -> Unit,
+    onLaunchExternalApp: (String) -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -320,6 +323,7 @@ private fun ToneDeskRoot(
                             onOpenSoundTab = viewModel::openSignalPath,
                             onOpenLockScreen = viewModel::openLockScreen,
                             onOpenFullLyrics = viewModel::openFullLyrics,
+                            onDisconnectExternal = viewModel::disconnectExternalSession,
                         )
 
                         DapTab.LIBRARY.name -> LibraryScreen(
@@ -358,7 +362,9 @@ private fun ToneDeskRoot(
                             onBack = viewModel::showPlayerHome,
                             onOpenMediaListenerSettings = viewModel::openNotificationListenerSettings,
                             onSearchChange = viewModel::updateAppSearchQuery,
-                            onLaunchApp = viewModel::launchExternalApp,
+                            onLaunchApp = onLaunchExternalApp,
+                            onDisconnectExternal = viewModel::disconnectExternalSession,
+                            onReconnectExternal = viewModel::reconnectExternalSession,
                         )
 
                         DapTab.SOUND.name -> SoundScreen(
@@ -422,6 +428,8 @@ private fun ToneDeskRoot(
                     onPrevious = viewModel::playPrevious,
                     onTogglePlayPause = viewModel::togglePlayPause,
                     onNext = viewModel::playNext,
+                    isExternalSession = state.isExternalSessionActive,
+                    onDisconnect = viewModel::disconnectExternalSession,
                 )
             }
 
@@ -457,7 +465,7 @@ private fun ToneDeskRoot(
         ) {
             LockScreenOverlay(
                 state = state,
-                onDismiss = viewModel::dismissLockScreen,
+                onDismiss = onDismissLockScreen,
                 onTogglePlayPause = viewModel::togglePlayPause,
                 onNext = viewModel::playNext,
                 onPrevious = viewModel::playPrevious,
