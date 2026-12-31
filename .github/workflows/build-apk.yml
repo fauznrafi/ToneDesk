@@ -1,0 +1,175 @@
+name: Build & Release Debug APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag untuk GitHub Release (contoh: v1.0-debug)'
+        required: false
+        default: 'v1.0-debug'
+        type: string
+      prerelease:
+        description: 'Tandai release sebagai pre-release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK 37 & Build-Tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(command -v sdkmanager || ls -1 "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
+          echo "Using sdkmanager: ${SDKMANAGER} (ANDROID_HOME=${SDK_ROOT})"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          yes | "${SDKMANAGER}" --licenses > /dev/null || true
+          "${SDKMANAGER}" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0"
+          echo "sdk.dir=${SDK_ROOT}" > local.properties
+
+      - name: Generate debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkey -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK and metadata
+        id: apk
+        run: |
+          METADATA="app/build/outputs/apk/debug/output-metadata.json"
+          VERSION_NAME=$(jq -r '.elements[0].versionName' "$METADATA")
+          VERSION_CODE=$(jq -r '.elements[0].versionCode' "$METADATA")
+          APP_ID=$(jq -r '.applicationId' "$METADATA")
+          APK_NAME="ToneDesk-v${VERSION_NAME}-debug.apk"
+
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+          SHA256=$(sha256sum "dist/${APK_NAME}" | awk '{print $1}')
+          SIZE=$(du -h "dist/${APK_NAME}" | awk '{print $1}')
+
+          {
+            echo "apk_name=${APK_NAME}"
+            echo "apk_path=dist/${APK_NAME}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "app_id=${APP_ID}"
+            echo "sha256=${SHA256}"
+            echo "size=${SIZE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.apk_name }}
+          path: ${{ steps.apk.outputs.apk_path }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          APK_NAME: ${{ steps.apk.outputs.apk_name }}
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          VERSION_NAME: ${{ steps.apk.outputs.version_name }}
+          VERSION_CODE: ${{ steps.apk.outputs.version_code }}
+          APP_ID: ${{ steps.apk.outputs.app_id }}
+          SHA256: ${{ steps.apk.outputs.sha256 }}
+          SIZE: ${{ steps.apk.outputs.size }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            TITLE="ToneDesk ${TAG}"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            else
+              PRERELEASE_FLAG=""
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            TITLE="ToneDesk ${TAG} (Debug APK)"
+            if [ "$INPUT_PRERELEASE" = "true" ]; then
+              PRERELEASE_FLAG="--prerelease"
+            else
+              PRERELEASE_FLAG=""
+            fi
+          else
+            TAG="v${VERSION_NAME}-debug"
+            TITLE="ToneDesk v${VERSION_NAME} (Debug APK)"
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          COMMIT_SHORT=$(echo "$SHORT_SHA" | cut -c1-7)
+          NOTES=$(cat <<EOF
+          Build APK debug otomatis untuk **ToneDesk** dari commit \`${COMMIT_SHORT}\`.
+
+          ### Detail Build
+          - **File**: \`${APK_NAME}\`
+          - **Application ID**: \`${APP_ID}\`
+          - **Versi**: \`${VERSION_NAME}\` (\`versionCode = ${VERSION_CODE}\`)
+          - **Ukuran**: ${SIZE}
+          - **SHA-256**: \`${SHA256}\`
+          - **Tanda tangan**: Debug keystore (dibuat saat CI build)
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA" $PRERELEASE_FLAG
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              $PRERELEASE_FLAG
+          fi
