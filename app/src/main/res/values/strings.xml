@@ -241,4 +241,13 @@
     <string name="settings_cloud_optional_title">Cloud Sync (Opsional)</string>
     <string name="settings_cloud_optional_desc">Musik lokal berjalan penuh secara offline. Masuk dengan Google jika ingin menyinkronkan playlist, favorit, lirik pilihan, dan preferensi lintas perangkat.</string>
     <string name="settings_cloud_badge_offline">OFFLINE</string>
+    <string name="settings_debug_logs_title">Debug / Error Logs</string>
+    <string name="settings_debug_logs_desc">Lihat error Firebase, App Check, Romaji AI, lirik online, dan crash terakhir.</string>
+    <string name="debug_logs_title">Debug / Error Logs</string>
+    <string name="debug_logs_copy_all">Copy All</string>
+    <string name="debug_logs_clear">Clear Logs</string>
+    <string name="debug_logs_close">Tutup</string>
+    <string name="debug_logs_empty">Belum ada log error atau diagnostik.</string>
+    <string name="debug_logs_copied">Semua log disalin ke clipboard.</string>
+    <string name="debug_logs_cleared">Semua log dihapus.</string>
 </resources>

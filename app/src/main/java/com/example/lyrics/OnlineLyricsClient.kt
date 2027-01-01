@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.model.LyricsDocument
 import com.example.model.LyricsProvider
 import com.example.model.LyricsProviderSelectionMode
+import com.example.system.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -323,7 +324,8 @@ object OnlineLyricsClient {
             }
             if (results.isEmpty()) LyricSearchOutcome.NotFound
             else LyricSearchOutcome.Success(results)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLogger.warn("OnlineLyrics", "LRCLIB search failed for '$clean': ${e.javaClass.simpleName}: ${e.message}", e)
             LyricSearchOutcome.NetworkError
         } finally {
             runCatching { connection?.disconnect() }
@@ -499,7 +501,8 @@ object OnlineLyricsClient {
                 )
                 else -> null
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLogger.warn("OnlineLyrics", "LRCLIB get failed for '$title': ${e.javaClass.simpleName}: ${e.message}", e)
             null
         } finally {
             runCatching { connection?.disconnect() }

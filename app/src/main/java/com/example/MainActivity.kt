@@ -52,6 +52,7 @@ import com.example.media.LocalLibraryRepository
 import com.example.model.DapTab
 import com.example.model.PlaylistItem
 import com.example.model.TrackClickBehavior
+import com.example.system.AppLogger
 import com.example.system.LockScreenController
 import com.example.system.configureAppCheck
 import com.example.ui.components.DapBottomDock
@@ -90,7 +91,7 @@ class MainActivity : ComponentActivity() {
     private var startupWarningMessage: String? = null
 
     private fun showStartupToast(message: String) {
-        Log.w(TAG, message)
+        AppLogger.warn(TAG, message)
         runCatching {
             Toast.makeText(this, message.take(120), Toast.LENGTH_SHORT).show()
         }
@@ -103,7 +104,7 @@ class MainActivity : ComponentActivity() {
         startupWarningMessage = try {
             configureAppCheck(this, intent)
         } catch (t: Throwable) {
-            Log.e(TAG, "Unexpected error during App Check setup", t)
+            AppLogger.error(TAG, "Unexpected error during App Check setup", t)
             "Firebase init error: ${t.localizedMessage ?: t.javaClass.simpleName}"
         }
 
@@ -224,14 +225,9 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 try {
-                    val hasApp = if (FirebaseApp.getApps(applicationContext).isEmpty()) {
-                        FirebaseApp.initializeApp(applicationContext) != null
-                    } else {
-                        true
-                    }
+                    val hasApp = AppLogger.ensureFirebaseInitialized(applicationContext, TAG)
                     if (!hasApp) {
-                        val msg = "Firebase unavailable (offline mode)"
-                        firebaseInitError = msg
+                        firebaseInitError = "Firebase unavailable (offline mode)"
                         return@LaunchedEffect
                     }
                     val auth = Firebase.auth
@@ -239,7 +235,7 @@ class MainActivity : ComponentActivity() {
                     currentUser = auth.currentUser
                 } catch (t: Throwable) {
                     val msg = "Firebase Auth error: ${t.localizedMessage ?: t.javaClass.simpleName}"
-                    Log.e(TAG, msg, t)
+                    AppLogger.error(TAG, msg, t)
                     firebaseInitError = msg
                     showStartupToast(msg)
                 }
@@ -305,7 +301,7 @@ class MainActivity : ComponentActivity() {
                             FirebaseFirestore.getInstance(databaseId)
                         } catch (t: Throwable) {
                             val msg = "Firestore error: ${t.localizedMessage ?: t.javaClass.simpleName}"
-                            Log.e(TAG, msg, t)
+                            AppLogger.error(TAG, msg, t)
                             showStartupToast(msg)
                             null
                         }

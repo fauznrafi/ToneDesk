@@ -25,21 +25,9 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
  * Catches Throwable so missing configs, linkage errors, or OEM quirks never force-close startup.
  */
 fun configureAppCheck(context: Context, intent: Intent?): String? {
-    val appReady = try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context) != null
-        } else {
-            true
-        }
-    } catch (t: Throwable) {
-        Log.e(TAG, "Failed to initialize FirebaseApp", t)
-        return "Firebase init error: ${t.localizedMessage ?: t.javaClass.simpleName}"
-    }
-
+    val appReady = AppLogger.ensureFirebaseInitialized(context, TAG)
     if (!appReady) {
-        val msg = "FirebaseApp unavailable (offline mode)"
-        Log.w(TAG, msg)
-        return msg
+        return "FirebaseApp unavailable (offline mode)"
     }
 
     return try {
@@ -56,18 +44,18 @@ fun configureAppCheck(context: Context, intent: Intent?): String? {
                     prefs.edit()
                         .putString(DEBUG_SECRET_KEY, debugToken)
                         .commit()
-                    Log.d(TAG, "App Check debug secret configured successfully.")
+                    AppLogger.info(TAG, "App Check debug secret configured successfully.")
                 } catch (t: Throwable) {
-                    Log.w(TAG, "Could not persist App Check debug secret", t)
+                    AppLogger.warn(TAG, "Could not persist App Check debug secret", t)
                 }
             } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+                AppLogger.warn(TAG, "No debug token found in Intent extra.")
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance(),
             )
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            AppLogger.info(TAG, "DebugAppCheckProviderFactory installed.")
             null
         } else {
             val resId = context.resources.getIdentifier(
@@ -81,21 +69,21 @@ fun configureAppCheck(context: Context, intent: Intent?): String? {
                     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey),
                     )
-                    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    AppLogger.info(TAG, "RecaptchaAppCheckProviderFactory installed.")
                     null
                 } else {
                     val msg = "App Check key blank (AI terbatas)"
-                    Log.e(TAG, msg)
+                    AppLogger.error(TAG, msg)
                     msg
                 }
             } else {
                 val msg = "App Check key missing (offline mode)"
-                Log.e(TAG, msg)
+                AppLogger.error(TAG, msg)
                 msg
             }
         }
     } catch (t: Throwable) {
-        Log.e(TAG, "Failed to initialize Firebase App Check", t)
+        AppLogger.error(TAG, "Failed to initialize Firebase App Check", t)
         "App Check error: ${t.localizedMessage ?: t.javaClass.simpleName}"
     }
 }

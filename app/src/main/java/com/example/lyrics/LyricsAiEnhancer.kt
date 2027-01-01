@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Log
 import com.example.model.LyricLine
 import com.example.model.LyricsDocument
+import com.example.system.AppLogger
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.QuotaExceededException
@@ -162,14 +164,14 @@ object LyricsAiEnhancer {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            AppLogger.warn(TAG, "Primary model ($PRIMARY_MODEL_NAME) timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            AppLogger.warn(TAG, "Primary model ($PRIMARY_MODEL_NAME) transient error; falling back", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
@@ -214,9 +216,15 @@ object LyricsAiEnhancer {
         }
 
         if (!allowNetwork) {
-            return@withContext EnhanceOutcome.Failed(
-                "Mode offline aktif. Aktifkan Network features di Settings untuk memproses Romaji/terjemahan.",
-            )
+            val msg = "Mode offline aktif. Aktifkan Network features di Settings untuk memproses Romaji/terjemahan."
+            AppLogger.warn(TAG, msg)
+            return@withContext EnhanceOutcome.Failed(msg)
+        }
+
+        // Ensure FirebaseApp is initialized before accessing Firebase.ai (e.g., if process started offline)
+        if (!AppLogger.ensureFirebaseInitialized(context, TAG)) {
+            val msg = "Firebase belum siap di build APK ini (google-services.json tidak ditemukan atau gagal inisialisasi). Cek Settings → Debug / Error Logs."
+            return@withContext EnhanceOutcome.Failed(msg)
         }
 
         // Send lines (cap at 140 lines to stay compact and fast)
@@ -279,13 +287,18 @@ object LyricsAiEnhancer {
 
             EnhanceOutcome.Enhanced(applyAnnotations(document, annotations, wantRoman, wantTranslate))
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Lyric enhancement timed out after fallback attempt", e)
+            AppLogger.error(TAG, "Lyric enhancement timed out after fallback attempt", e)
             EnhanceOutcome.Failed("Waktu proses Firebase AI habis (timeout). Periksa koneksi lalu coba lagi.")
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Firebase AI lyric enhancement failed", e)
-            EnhanceOutcome.Failed(formatAiError(e))
+        } catch (t: Throwable) {
+            AppLogger.error(TAG, "Firebase AI lyric enhancement failed", t)
+            val errMsg = if (t is Exception) {
+                formatAiError(t)
+            } else {
+                "AI error (${t.javaClass.simpleName}): ${t.localizedMessage ?: "unexpected error"}"
+            }
+            EnhanceOutcome.Failed(errMsg)
         }
     }
 

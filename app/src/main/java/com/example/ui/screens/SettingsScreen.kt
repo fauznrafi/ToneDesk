@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Home
@@ -46,7 +47,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.LyricsDisplayBehavior
 import com.example.model.LyricsProvider
@@ -62,6 +67,8 @@ import com.example.model.LyricsProviderSelectionMode
 import com.example.model.QueueEndBehavior
 import com.example.model.ScreenOffVolumeBehavior
 import com.example.model.TrackClickBehavior
+import com.example.system.AppLogger
+import com.example.ui.components.DebugLogsDialog
 import com.example.ui.components.FormatBadge
 import com.example.ui.theme.DapThemeMode
 import com.example.ui.theme.LocalToneColors
@@ -811,6 +818,24 @@ fun SettingsScreen(
                             ),
                             modifier = Modifier.testTag("settings_network_features_toggle"),
                         )
+                    }
+                    HorizontalDivider(color = toneColors.hairline)
+                    val debugLogs by AppLogger.entries.collectAsStateWithLifecycle()
+                    val errorCount = debugLogs.count {
+                        it.level == AppLogger.Level.ERROR || it.level == AppLogger.Level.FATAL
+                    }
+                    var showDebugLogs by remember { mutableStateOf(false) }
+                    SettingsActionRow(
+                        icon = Icons.Rounded.BugReport,
+                        title = stringResource(R.string.settings_debug_logs_title),
+                        subtitle = stringResource(R.string.settings_debug_logs_desc),
+                        badgeText = if (errorCount > 0) "$errorCount ERR" else "${debugLogs.size} LOG",
+                        isPositive = errorCount == 0,
+                        testTag = "settings_debug_logs_row",
+                        onClick = { showDebugLogs = true },
+                    )
+                    if (showDebugLogs) {
+                        DebugLogsDialog(onDismiss = { showDebugLogs = false })
                     }
                 }
             }
