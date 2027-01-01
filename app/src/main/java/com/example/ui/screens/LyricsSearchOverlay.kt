@@ -2,6 +2,11 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +17,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,13 +36,16 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +65,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -63,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.lyrics.LrcParser
 import com.example.lyrics.OnlineLyricsClient.LyricSearchResult
 import com.example.ui.components.FormatBadge
 import com.example.ui.components.formatTimeMs
@@ -71,6 +82,7 @@ import com.example.ui.theme.LocalToneColors
 /**
  * Translucent dark-glass In-App Lyrics Search overlay hosted inside FullLyricsScreen.
  * Preserves the underlying ambient cover art, playback state, and synced lyrics list.
+ * Tapping any search result card opens a full scrollable Preview Lirik modal before applying.
  */
 @Composable
 fun LyricsSearchOverlay(
@@ -84,11 +96,17 @@ fun LyricsSearchOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BackHandler { onDismiss() }
-
     val toneColors = LocalToneColors.current
     val focusManager = LocalFocusManager.current
-    var expandedResultId by remember { mutableStateOf<Long?>(null) }
+    var previewResult by remember { mutableStateOf<LyricSearchResult?>(null) }
+
+    BackHandler {
+        if (previewResult != null) {
+            previewResult = null
+        } else {
+            onDismiss()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -354,14 +372,13 @@ fun LyricsSearchOverlay(
                                 items = results,
                                 key = { index, item -> "${item.id}_$index" },
                             ) { index, item ->
-                                val isExpanded = expandedResultId == item.id
                                 SearchResultCard(
                                     item = item,
-                                    isExpanded = isExpanded,
                                     index = index,
                                     accentColor = toneColors.activeAccent,
-                                    onToggleExpand = {
-                                        expandedResultId = if (isExpanded) null else item.id
+                                    onPreview = {
+                                        focusManager.clearFocus()
+                                        previewResult = item
                                     },
                                     onApply = { onApplyResult(item) },
                                 )
@@ -371,16 +388,48 @@ fun LyricsSearchOverlay(
                 }
             }
         }
+
+        // Full Scrollable Lyrics Preview Modal Sheet
+        AnimatedVisibility(
+            visible = previewResult != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(160)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xA6000000))
+                    .clickable(onClick = { previewResult = null }),
+            )
+        }
+
+        AnimatedVisibility(
+            visible = previewResult != null,
+            enter = slideInVertically(tween(240)) { it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(200)) { it } + fadeOut(tween(150)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            previewResult?.let { selected ->
+                LyricsPreviewSheet(
+                    item = selected,
+                    accentColor = toneColors.activeAccent,
+                    onDismiss = { previewResult = null },
+                    onApply = {
+                        previewResult = null
+                        onApplyResult(selected)
+                    },
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun SearchResultCard(
     item: LyricSearchResult,
-    isExpanded: Boolean,
     index: Int,
     accentColor: Color,
-    onToggleExpand: () -> Unit,
+    onPreview: () -> Unit,
     onApply: () -> Unit,
 ) {
     Column(
@@ -393,8 +442,9 @@ private fun SearchResultCard(
                 color = if (item.isSynced) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
                 shape = RoundedCornerShape(14.dp),
             )
-            .clickable(onClick = onToggleExpand)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .clickable(onClick = onPreview)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("lyrics_search_card_$index"),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -472,33 +522,305 @@ private fun SearchResultCard(
         val previewLines = item.previewLines
         if (previewLines.isNotEmpty()) {
             Spacer(modifier = Modifier.height(8.dp))
-            AnimatedVisibility(visible = !isExpanded) {
+            Text(
+                text = "\"${previewLines.first()}\"",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.44f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Visibility,
+                    contentDescription = null,
+                    tint = accentColor.copy(alpha = 0.68f),
+                    modifier = Modifier.size(12.dp),
+                )
+                Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = "\"${previewLines.first()}\"",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White.copy(alpha = 0.44f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = stringResource(R.string.lyrics_search_preview_hint),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                    color = accentColor.copy(alpha = 0.72f),
                 )
             }
-            AnimatedVisibility(visible = isExpanded) {
+        }
+    }
+}
+
+@Composable
+private fun LyricsPreviewSheet(
+    item: LyricSearchResult,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onApply: () -> Unit,
+) {
+    val parsedDocument = remember(item.id, item.bestPayload) {
+        LrcParser.parse(item.bestPayload, sourceLabel = item.provider.label)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.86f)
+            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+            .background(Color(0xFF121218))
+            .border(
+                width = 0.8.dp,
+                color = Color.White.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            )
+            .clickable(enabled = true, onClick = {}) // Absorb clicks inside sheet
+            .testTag("lyrics_preview_sheet"),
+    ) {
+        // Drag handle pill
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp, bottom = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(40.dp)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.28f)),
+            )
+        }
+
+        // Top Sheet Label + Close Button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(R.string.lyrics_preview_title).uppercase(),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    letterSpacing = 1.4.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = accentColor,
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("lyrics_preview_top_close_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.cd_close),
+                    tint = Color.White.copy(alpha = 0.72f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+
+        // Track Metadata Header
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+        ) {
+            Text(
+                text = item.trackName,
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = Color(0xFFFAF7F2),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(3.dp))
+            val artistAlbum = buildString {
+                append(item.artistName)
+                if (item.albumName.isNotBlank()) {
+                    append(" · ")
+                    append(item.albumName)
+                }
+            }
+            Text(
+                text = artistAlbum,
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.68f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FormatBadge(
+                    text = if (item.isSynced) "SYNCED" else "PLAIN",
+                    accent = item.isSynced,
+                )
+                FormatBadge(
+                    text = item.provider.label.uppercase(),
+                    accent = false,
+                )
+                if (item.durationSec > 0L) {
+                    Text(
+                        text = formatTimeMs(item.durationSec * 1000L),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.56f),
+                    )
+                }
+                if (!parsedDocument.isEmpty) {
+                    Text(
+                        text = "· ${parsedDocument.lines.size} baris",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.46f),
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(thickness = 0.6.dp, color = Color.White.copy(alpha = 0.10f))
+
+        // Full Scrollable Lyrics Body
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            if (parsedDocument.isEmpty) {
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.Black.copy(alpha = 0.28f))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    previewLines.forEach { line ->
-                        Text(
-                            text = line,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.72f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    Icon(
+                        imageVector = Icons.Rounded.Lyrics,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.35f),
+                        modifier = Modifier.size(34.dp),
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = stringResource(R.string.lyrics_preview_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.58f),
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("lyrics_preview_list"),
+                ) {
+                    itemsIndexed(
+                        items = parsedDocument.lines,
+                        key = { index, line -> "preview_${line.timestampMs}_$index" },
+                    ) { _, line ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            if (parsedDocument.isSynced) {
+                                Text(
+                                    text = formatTimeMs(line.timestampMs),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    color = Color.White.copy(alpha = 0.38f),
+                                    modifier = Modifier
+                                        .width(44.dp)
+                                        .padding(top = 3.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = line.text,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = 15.sp,
+                                        lineHeight = 22.sp,
+                                    ),
+                                    color = Color(0xFFFAF7F2).copy(alpha = 0.90f),
+                                )
+                                if (!line.secondaryText.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = line.secondaryText,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontSize = 12.5.sp,
+                                            lineHeight = 17.sp,
+                                        ),
+                                        color = Color.White.copy(alpha = 0.58f),
+                                    )
+                                }
+                            }
+                        }
                     }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 0.6.dp, color = Color.White.copy(alpha = 0.10f))
+
+        // Pinned Action Footer
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(12.dp),
+                color = Color.White.copy(alpha = 0.10f),
+                contentColor = Color(0xFFFAF7F2),
+                modifier = Modifier
+                    .weight(1f)
+                    .minimumInteractiveComponentSize()
+                    .height(48.dp)
+                    .testTag("lyrics_preview_close_button"),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = stringResource(R.string.lyrics_preview_close),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.Medium,
+                        ),
+                    )
+                }
+            }
+
+            Surface(
+                onClick = onApply,
+                shape = RoundedCornerShape(12.dp),
+                color = accentColor,
+                contentColor = Color(0xFF0A0A0D),
+                modifier = Modifier
+                    .weight(1.4f)
+                    .minimumInteractiveComponentSize()
+                    .height(48.dp)
+                    .testTag("lyrics_preview_apply_button"),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.lyrics_preview_apply),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
                 }
             }
         }

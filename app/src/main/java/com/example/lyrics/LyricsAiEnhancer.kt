@@ -1,30 +1,97 @@
 package com.example.lyrics
 
 import android.content.Context
+import android.util.Log
 import com.example.model.LyricLine
 import com.example.model.LyricsDocument
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Optional end-user-key Gemini enhancer for instant romanization (Japanese/Korean/Mandarin)
- * and Indonesian translation of active lyrics. Uses the user's own API key stored locally
- * in DataStore via the x-goog-api-key header (HTTPS only, cached on disk for offline replay).
+ * Gemini enhancer powered by Firebase AI Logic & App Check (no client API key required)
+ * for instant romanization (Japanese/Korean/Mandarin) and Indonesian translation of lyrics.
+ * Results are cached in memory and on disk for offline replay.
  */
 object LyricsAiEnhancer {
 
-    private const val GEMINI_ENDPOINT =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    private const val TIMEOUT_MS = 18_000
+    private const val TAG = "LyricsAiEnhancer"
+    private const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+    private const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+    private const val PRIMARY_TIMEOUT_MS = 25_000L
+    private const val FALLBACK_TIMEOUT_MS = 35_000L
     private const val CACHE_DIR_NAME = "lyrics_ai_cache"
+    private const val MAX_LINES = 140
+
+    private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+    private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+    private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+        "unavailable",
+        "overloaded",
+        "high demand",
+        "resource exhausted",
+        "resource_exhausted",
+        "quota",
+        "rate limit",
+        "too many requests",
+        "deadline exceeded",
+    )
+
+    private val lyricsEnhancementSchema = Schema.obj(
+        properties = mapOf(
+            "lines" to Schema.array(
+                items = Schema.string(
+                    description = "Annotated line corresponding 1:1 to each input lyric line, or empty string if blank/instrumental.",
+                ),
+                description = "Array of annotated lyric strings with exact same length and order as input lines.",
+            ),
+        ),
+    )
+
+    private fun createConfig(level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = lyricsEnhancementSchema
+        temperature = 0.2f
+        maxOutputTokens = 8192
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private val primaryModel: GenerativeModel by lazy {
+        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; LOW minimizes latency safely.
+        Firebase.ai.generativeModel(
+            modelName = PRIMARY_MODEL_NAME,
+            generationConfig = createConfig(ThinkingLevel.LOW),
+        )
+    }
+
+    private val fallbackModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = FALLBACK_MODEL_NAME,
+            generationConfig = createConfig(ThinkingLevel.MINIMAL),
+        )
+    }
 
     private val memoryCache = ConcurrentHashMap<String, List<String>>()
 
@@ -37,10 +104,46 @@ object LyricsAiEnhancer {
     fun containsCjkKanaOrHangul(text: String): Boolean = text.any { ch ->
         val code = ch.code
         code in 0x3040..0x30FF || // Hiragana & Katakana
+            code in 0xFF66..0xFF9D || // Halfwidth Katakana
             code in 0x4E00..0x9FFF || // CJK Unified Ideographs (Japanese/Chinese)
             code in 0x3400..0x4DBF || // CJK Extension A
             code in 0xAC00..0xD7AF || // Hangul Syllables (Korean)
-            code in 0x1100..0x11FF // Hangul Jamo
+            code in 0x1100..0x11FF || // Hangul Jamo
+            code in 0x3130..0x318F // Hangul Compatibility Jamo
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        block: suspend (GenerativeModel) -> T,
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
     suspend fun enhanceIfRequested(
@@ -48,18 +151,14 @@ object LyricsAiEnhancer {
         document: LyricsDocument,
         enableRomanization: Boolean,
         enableTranslationId: Boolean,
-        apiKey: String,
+        allowNetwork: Boolean = true,
     ): EnhanceOutcome = withContext(Dispatchers.IO) {
         if (document.isEmpty) return@withContext EnhanceOutcome.Skipped
-        val cleanKey = apiKey.trim()
         val hasCjk = document.lines.any { containsCjkKanaOrHangul(it.text) }
         val wantRoman = enableRomanization && hasCjk
         val wantTranslate = enableTranslationId
 
         if (!wantRoman && !wantTranslate) {
-            return@withContext EnhanceOutcome.Skipped
-        }
-        if (cleanKey.isBlank()) {
             return@withContext EnhanceOutcome.Skipped
         }
 
@@ -80,14 +179,20 @@ object LyricsAiEnhancer {
             }
         }
 
+        if (!allowNetwork) {
+            return@withContext EnhanceOutcome.Failed(
+                "Mode offline aktif. Aktifkan Network features di Settings untuk memproses Romaji/terjemahan.",
+            )
+        }
+
         // Send lines (cap at 140 lines to stay compact and fast)
-        val targetLines = document.lines.take(140)
+        val targetLines = document.lines.take(MAX_LINES)
         val linesJson = JSONArray().apply {
             targetLines.forEach { put(it.text) }
         }
-        val instruction = buildString {
+        val prompt = buildString {
             append("You are a lyric romanization and translation helper. ")
-            append("Given a JSON array of song lyric lines, return a JSON array of strings with the EXACT SAME length (")
+            append("Given a JSON array of song lyric lines, return a JSON object with a \"lines\" array of strings having the EXACT SAME length (")
             append(targetLines.size)
             append("). ")
             when {
@@ -101,73 +206,27 @@ object LyricsAiEnhancer {
                     "For each line, write a concise, natural Indonesian translation. If a line is blank or instrumental, return \"\".",
                 )
             }
-            append(" Output ONLY a valid JSON array of strings, nothing else.\n\nLines:\n")
+            append("\n\nInput lines:\n")
             append(linesJson.toString())
         }
 
-        val requestBody = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", instruction)),
-                    ),
-                ),
-            )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("responseMimeType", "application/json")
-                    put("temperature", 0.2)
-                },
-            )
-        }
-
-        var conn: HttpURLConnection? = null
         try {
-            val url = URL(GEMINI_ENDPOINT)
-            if (!url.protocol.equals("https", ignoreCase = true)) {
-                return@withContext EnhanceOutcome.Failed("Koneksi tidak aman.")
-            }
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("x-goog-api-key", cleanKey)
-            }
-            conn.outputStream.use { os ->
-                os.write(requestBody.toString().toByteArray(StandardCharsets.UTF_8))
+            val jsonString = runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                    }
+                }
+                buffer.toString()
             }
 
-            val code = conn.responseCode
-            if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
-                return@withContext EnhanceOutcome.Failed("Gemini API Key tidak valid atau akses ditolak.")
-            }
-            if (code != HttpURLConnection.HTTP_OK) {
-                return@withContext EnhanceOutcome.Failed("Gagal memproses lirik AI (HTTP $code).")
+            if (jsonString.isBlank()) {
+                return@withContext EnhanceOutcome.Failed("Respons AI kosong. Coba lagi nanti.")
             }
 
-            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            val textResp = JSONObject(body)
-                .optJSONArray("candidates")
-                ?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?.optJSONObject(0)
-                ?.optString("text", "")
-                ?.trim()
-                .orEmpty()
-
-            val cleanedJson = textResp
-                .removePrefix("```json")
-                .removePrefix("```")
-                .removeSuffix("```")
-                .trim()
-
-            val parsedArr = JSONArray(cleanedJson)
+            val parsedArr = JSONObject(jsonString).getJSONArray("lines")
             val annotations = List(document.lines.size) { idx ->
                 if (idx < parsedArr.length()) parsedArr.optString(idx, "").trim() else ""
             }
@@ -179,10 +238,17 @@ object LyricsAiEnhancer {
             }
 
             EnhanceOutcome.Enhanced(applyAnnotations(document, annotations, wantRoman, wantTranslate))
-        } catch (_: Exception) {
-            EnhanceOutcome.Failed("Gagal menghubungi Gemini API untuk romanisasi/terjemahan.")
-        } finally {
-            runCatching { conn?.disconnect() }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Lyric enhancement timed out after fallback attempt", e)
+            EnhanceOutcome.Failed("Waktu proses AI habis. Periksa koneksi lalu coba lagi.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI lyric enhancement failed", e)
+            EnhanceOutcome.Failed(
+                e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Gagal memproses romanisasi/terjemahan lirik dengan Gemini.",
+            )
         }
     }
 

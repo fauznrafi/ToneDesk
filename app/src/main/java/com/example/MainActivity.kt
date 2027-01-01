@@ -42,6 +42,7 @@ import com.example.media.LocalLibraryRepository
 import com.example.model.DapTab
 import com.example.model.TrackClickBehavior
 import com.example.system.LockScreenController
+import com.example.system.configureAppCheck
 import com.example.ui.components.DapBottomDock
 import com.example.ui.components.DapStatusBar
 import com.example.ui.components.LibraryFoldersDialog
@@ -64,6 +65,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Configure Firebase App Check with launch intent before any UI or Firebase operations
+        configureAppCheck(this, intent)
+
         enableEdgeToEdge()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -406,7 +411,6 @@ private fun ToneDeskRoot(
                             onManualLyricsProviderChange = viewModel::setManualLyricsProvider,
                             onEnableRomanizationChange = viewModel::setEnableRomanization,
                             onEnableTranslationIdChange = viewModel::setEnableTranslationId,
-                            onSaveGeminiApiKey = viewModel::saveGeminiApiKey,
                             onLyricsScaleChange = viewModel::setLyricsScale,
                             onAdjustLyricsOffset = viewModel::adjustLyricsOffset,
                             onResetLyricsOffset = viewModel::resetLyricsOffset,
@@ -470,6 +474,7 @@ private fun ToneDeskRoot(
                 onLyricsSearchQueryChange = viewModel::updateLyricsSearchQuery,
                 onSubmitLyricsSearch = viewModel::submitLyricsSearch,
                 onApplySearchedLyric = viewModel::applySearchedLyric,
+                onToggleRomanization = viewModel::toggleRomanizationFromLyrics,
             )
         }
 

@@ -14,40 +14,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,7 +44,7 @@ import com.example.ui.theme.LocalToneColors
  * Modular Lyrics & Plugins controls inside Settings:
  * - 4-mode Lyrics Display Behavior selector
  * - Multi-provider selection mode (Auto fallback vs Manual) and provider toggles
- * - Optional Romanization (CJK/JP/KR) & Indonesian Translation toggles with local Gemini API key entry
+ * - Optional Romanization (CJK/JP/KR) & Indonesian Translation powered by Firebase AI Logic (no API key needed)
  */
 @Composable
 fun LyricsPluginsSection(
@@ -74,18 +55,8 @@ fun LyricsPluginsSection(
     onManualLyricsProviderChange: (LyricsProvider) -> Unit,
     onEnableRomanizationChange: (Boolean) -> Unit,
     onEnableTranslationIdChange: (Boolean) -> Unit,
-    onSaveGeminiApiKey: (String) -> Unit,
 ) {
     val toneColors = LocalToneColors.current
-    val focusManager = LocalFocusManager.current
-    var apiKeyDraft by remember { mutableStateOf(prefs.geminiApiKey) }
-    var showKey by remember { mutableStateOf(false) }
-
-    LaunchedEffect(prefs.geminiApiKey) {
-        if (apiKeyDraft != prefs.geminiApiKey && apiKeyDraft.isEmpty()) {
-            apiKeyDraft = prefs.geminiApiKey
-        }
-    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         // Section label
@@ -354,134 +325,32 @@ fun LyricsPluginsSection(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Optional local Gemini API Key entry
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Rounded.Key,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(15.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = stringResource(R.string.settings_gemini_key_label),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            if (prefs.geminiApiKey.isNotBlank()) {
-                Spacer(modifier = Modifier.width(8.dp))
-                FormatBadge(text = "SAVED", accent = true)
-            }
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-
+        // Keyless Gemini AI Logic status note
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
                 .border(0.75.dp, toneColors.hairline, RoundedCornerShape(10.dp))
-                .padding(start = 12.dp, end = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .testTag("settings_gemini_ai_status"),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (apiKeyDraft.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.settings_gemini_key_placeholder),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = apiKeyDraft,
-                    onValueChange = { apiKeyDraft = it },
-                    singleLine = true,
-                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    textStyle = MaterialTheme.typography.bodySmall.copy(
-                        color = MaterialTheme.colorScheme.onBackground,
-                    ),
-                    cursorBrush = SolidColor(toneColors.activeAccent),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp)
-                        .testTag("settings_gemini_key_input"),
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_gemini_ai_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = stringResource(R.string.settings_gemini_ai_helper),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(
-                onClick = { showKey = !showKey },
-                modifier = Modifier.testTag("settings_gemini_key_visibility_toggle"),
-            ) {
-                Icon(
-                    imageVector = if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                    contentDescription = if (showKey) "Sembunyikan API Key" else "Tampilkan API Key",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = stringResource(R.string.settings_gemini_key_helper),
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Surface(
-                onClick = {
-                    focusManager.clearFocus()
-                    onSaveGeminiApiKey(apiKeyDraft)
-                },
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier
-                    .weight(1f)
-                    .minimumInteractiveComponentSize()
-                    .height(48.dp)
-                    .testTag("settings_gemini_key_save_button"),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text(
-                        text = stringResource(R.string.settings_gemini_key_save),
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    )
-                }
-            }
-            if (prefs.geminiApiKey.isNotBlank() || apiKeyDraft.isNotBlank()) {
-                Surface(
-                    onClick = {
-                        focusManager.clearFocus()
-                        apiKeyDraft = ""
-                        onSaveGeminiApiKey("")
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .height(48.dp)
-                        .testTag("settings_gemini_key_clear_button"),
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 16.dp)) {
-                        Text(
-                            text = stringResource(R.string.settings_gemini_key_clear),
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                }
-            }
+            FormatBadge(text = "GEMINI", accent = true)
         }
     }
 }

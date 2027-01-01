@@ -87,7 +87,6 @@ fun SettingsScreen(
     onManualLyricsProviderChange: (LyricsProvider) -> Unit = {},
     onEnableRomanizationChange: (Boolean) -> Unit = {},
     onEnableTranslationIdChange: (Boolean) -> Unit = {},
-    onSaveGeminiApiKey: (String) -> Unit = {},
     onLyricsScaleChange: (Float) -> Unit,
     onAdjustLyricsOffset: (Long) -> Unit = {},
     onResetLyricsOffset: () -> Unit = {},
@@ -439,7 +438,6 @@ fun SettingsScreen(
                         onManualLyricsProviderChange = onManualLyricsProviderChange,
                         onEnableRomanizationChange = onEnableRomanizationChange,
                         onEnableTranslationIdChange = onEnableTranslationIdChange,
-                        onSaveGeminiApiKey = onSaveGeminiApiKey,
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))

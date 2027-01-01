@@ -105,6 +105,7 @@ data class ToneDeskUiState(
     val isLyricsSearching: Boolean = false,
     val lyricsSearchResults: List<LyricSearchResult> = emptyList(),
     val lyricsSearchError: String? = null,
+    val isEnhancingLyrics: Boolean = false,
 ) {
     val availableFolders: List<LibraryFolderInfo>
         get() = libraryTracks
@@ -844,27 +845,14 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     else "Lirik disimpan untuk diputar offline",
                 )
                 val prefs = _uiState.value.preferences
-                if (prefs.networkFeaturesEnabled &&
-                    prefs.geminiApiKey.isNotBlank() &&
-                    (prefs.enableRomanization || prefs.enableTranslationId)
-                ) {
-                    when (
-                        val enhanced = LyricsAiEnhancer.enhanceIfRequested(
-                            context = ctx,
-                            document = savedDoc,
-                            enableRomanization = prefs.enableRomanization,
-                            enableTranslationId = prefs.enableTranslationId,
-                            apiKey = prefs.geminiApiKey,
-                        )
-                    ) {
-                        is LyricsAiEnhancer.EnhanceOutcome.Enhanced -> {
-                            if (lastLoadedLyricsTrackId == track.id || _uiState.value.currentTrack?.id == track.id) {
-                                _uiState.update { it.copy(lyrics = enhanced.document) }
-                            }
-                        }
-                        is LyricsAiEnhancer.EnhanceOutcome.Failed -> showBanner(enhanced.message)
-                        LyricsAiEnhancer.EnhanceOutcome.Skipped -> Unit
-                    }
+                if (prefs.enableRomanization || prefs.enableTranslationId) {
+                    enhanceLyricsDocument(
+                        trackId = track.id,
+                        document = savedDoc,
+                        enableRomanization = prefs.enableRomanization,
+                        enableTranslationId = prefs.enableTranslationId,
+                        allowNetwork = prefs.networkFeaturesEnabled,
+                    )
                 }
             } else {
                 showBanner("Format lirik tidak valid, silakan pilih hasil lain.")
@@ -1199,11 +1187,97 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(preferences = it.preferences.copy(enableRomanization = enabled)) }
         viewModelScope.launch {
             preferencesStore.setEnableRomanization(enabled)
-            if (enabled && _uiState.value.preferences.geminiApiKey.isBlank()) {
-                showBanner("Tambahkan Gemini API Key di bawah untuk mengaktifkan romanisasi.")
-            } else {
-                _uiState.value.currentTrack?.let { loadLyricsFor(it) }
+            val state = _uiState.value
+            val track = state.currentTrack
+            if (track != null) {
+                if (enabled && !state.lyrics.isEmpty) {
+                    enhanceLyricsDocument(
+                        trackId = track.id,
+                        document = state.lyrics,
+                        enableRomanization = true,
+                        enableTranslationId = state.preferences.enableTranslationId,
+                        allowNetwork = state.preferences.networkFeaturesEnabled,
+                        notifyIfNonCjk = false,
+                    )
+                } else {
+                    loadLyricsFor(track)
+                }
             }
+        }
+    }
+
+    fun toggleRomanizationFromLyrics() {
+        val currentState = _uiState.value
+        val nextEnabled = !currentState.preferences.enableRomanization
+        _uiState.update { it.copy(preferences = it.preferences.copy(enableRomanization = nextEnabled)) }
+        viewModelScope.launch {
+            preferencesStore.setEnableRomanization(nextEnabled)
+            val latest = _uiState.value
+            val track = latest.currentTrack
+            if (nextEnabled) {
+                if (track == null || latest.lyrics.isEmpty) {
+                    showBanner("Romaji aktif. Akan otomatis tampil saat lirik CJK/JP/KR tersedia.")
+                } else {
+                    enhanceLyricsDocument(
+                        trackId = track.id,
+                        document = latest.lyrics,
+                        enableRomanization = true,
+                        enableTranslationId = latest.preferences.enableTranslationId,
+                        allowNetwork = latest.preferences.networkFeaturesEnabled,
+                        notifyIfNonCjk = true,
+                    )
+                }
+            } else {
+                if (track != null) {
+                    loadLyricsFor(track)
+                }
+                showBanner("Romaji dinonaktifkan.")
+            }
+        }
+    }
+
+    private suspend fun enhanceLyricsDocument(
+        trackId: String,
+        document: LyricsDocument,
+        enableRomanization: Boolean,
+        enableTranslationId: Boolean,
+        allowNetwork: Boolean,
+        notifyIfNonCjk: Boolean = false,
+    ) {
+        if (document.isEmpty) return
+        val hasCjk = document.lines.any { LyricsAiEnhancer.containsCjkKanaOrHangul(it.text) }
+        val willRunRoman = enableRomanization && hasCjk
+        if (!willRunRoman && !enableTranslationId) {
+            if (notifyIfNonCjk && enableRomanization && !hasCjk) {
+                showBanner("Tidak ada karakter Jepang, Korea, atau Mandarin pada lirik ini.")
+            }
+            return
+        }
+        _uiState.update { it.copy(isEnhancingLyrics = true) }
+        try {
+            when (
+                val enhanced = LyricsAiEnhancer.enhanceIfRequested(
+                    context = ctx,
+                    document = document,
+                    enableRomanization = enableRomanization,
+                    enableTranslationId = enableTranslationId,
+                    allowNetwork = allowNetwork,
+                )
+            ) {
+                is LyricsAiEnhancer.EnhanceOutcome.Enhanced -> {
+                    if (lastLoadedLyricsTrackId == trackId || _uiState.value.currentTrack?.id == trackId) {
+                        _uiState.update { it.copy(lyrics = enhanced.document) }
+                    }
+                }
+                is LyricsAiEnhancer.EnhanceOutcome.Failed -> {
+                    if (lastLoadedLyricsTrackId == trackId || _uiState.value.currentTrack?.id == trackId) {
+                        showBanner(enhanced.message)
+                    }
+                }
+                LyricsAiEnhancer.EnhanceOutcome.Skipped -> Unit
+            }
+        } finally {
+            _uiState.update { it.copy(isEnhancingLyrics = false) }
         }
     }
 
@@ -1211,11 +1285,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(preferences = it.preferences.copy(enableTranslationId = enabled)) }
         viewModelScope.launch {
             preferencesStore.setEnableTranslationId(enabled)
-            if (enabled && _uiState.value.preferences.geminiApiKey.isBlank()) {
-                showBanner("Tambahkan Gemini API Key di bawah untuk mengaktifkan terjemahan.")
-            } else {
-                _uiState.value.currentTrack?.let { loadLyricsFor(it) }
-            }
+            _uiState.value.currentTrack?.let { loadLyricsFor(it) }
         }
     }
 
@@ -1703,33 +1773,15 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(lyrics = doc) }
             }
 
-            // 7) Optional Gemini romanization / Indonesian translation (only when enabled + key set)
-            if (!doc.isEmpty &&
-                prefs.networkFeaturesEnabled &&
-                prefs.geminiApiKey.isNotBlank() &&
-                (prefs.enableRomanization || prefs.enableTranslationId)
-            ) {
-                when (
-                    val enhanced = LyricsAiEnhancer.enhanceIfRequested(
-                        context = ctx,
-                        document = doc,
-                        enableRomanization = prefs.enableRomanization,
-                        enableTranslationId = prefs.enableTranslationId,
-                        apiKey = prefs.geminiApiKey,
-                    )
-                ) {
-                    is LyricsAiEnhancer.EnhanceOutcome.Enhanced -> {
-                        if (lastLoadedLyricsTrackId == track.id) {
-                            _uiState.update { it.copy(lyrics = enhanced.document) }
-                        }
-                    }
-                    is LyricsAiEnhancer.EnhanceOutcome.Failed -> {
-                        if (lastLoadedLyricsTrackId == track.id) {
-                            showBanner(enhanced.message)
-                        }
-                    }
-                    LyricsAiEnhancer.EnhanceOutcome.Skipped -> Unit
-                }
+            // 7) Optional Gemini romanization / Indonesian translation via Firebase AI Logic (no API key needed)
+            if (!doc.isEmpty && (prefs.enableRomanization || prefs.enableTranslationId)) {
+                enhanceLyricsDocument(
+                    trackId = track.id,
+                    document = doc,
+                    enableRomanization = prefs.enableRomanization,
+                    enableTranslationId = prefs.enableTranslationId,
+                    allowNetwork = prefs.networkFeaturesEnabled,
+                )
             }
         }
     }

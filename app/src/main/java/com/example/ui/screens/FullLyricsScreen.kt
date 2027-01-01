@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -88,6 +89,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -134,6 +139,7 @@ fun FullLyricsScreen(
     onLyricsSearchQueryChange: (String) -> Unit = {},
     onSubmitLyricsSearch: () -> Unit = {},
     onApplySearchedLyric: (LyricSearchResult) -> Unit = {},
+    onToggleRomanization: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BackHandler {
@@ -350,6 +356,60 @@ fun FullLyricsScreen(
 
                     Spacer(modifier = Modifier.width(2.dp))
 
+                    // Romaji toggle pill ("A/あ") synced with Settings
+                    val isRomajiEnabled = state.preferences.enableRomanization
+                    val isEnhancing = state.isEnhancingLyrics
+                    val romajiContentDesc = stringResource(R.string.cd_toggle_romaji)
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .semantics {
+                                contentDescription = romajiContentDesc
+                                role = Role.Switch
+                            }
+                            .clickable(onClick = onToggleRomanization)
+                            .testTag("full_lyrics_romaji_toggle"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isRomajiEnabled) toneColors.activeAccent.copy(alpha = 0.22f)
+                                    else Color.White.copy(alpha = 0.08f),
+                                )
+                                .border(
+                                    width = 0.8.dp,
+                                    color = if (isRomajiEnabled) toneColors.activeAccent.copy(alpha = 0.72f)
+                                    else Color.White.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (isEnhancing && isRomajiEnabled) {
+                                CircularProgressIndicator(
+                                    color = toneColors.activeAccent,
+                                    strokeWidth = 1.6.dp,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = stringResource(R.string.lyrics_romaji_pill),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.2.sp,
+                                ),
+                                color = if (isRomajiEnabled) toneColors.activeAccent
+                                else Color.White.copy(alpha = 0.78f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
                     // In-App Lyrics Search action
                     IconButton(
                         onClick = onOpenLyricsSearch,
@@ -398,6 +458,42 @@ fun FullLyricsScreen(
                             contentDescription = stringResource(R.string.cd_share_lyrics),
                             tint = Color.White.copy(alpha = 0.78f),
                             modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                // Subtle inline status pill while Romaji/translation AI is processing
+                AnimatedVisibility(
+                    visible = state.isEnhancingLyrics,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(180)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .border(0.6.dp, toneColors.activeAccent.copy(alpha = 0.45f), CircleShape)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .testTag("full_lyrics_enhancing_indicator"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            color = toneColors.activeAccent,
+                            strokeWidth = 1.6.dp,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (state.preferences.enableRomanization && state.preferences.enableTranslationId) {
+                                stringResource(R.string.lyrics_ai_processing_both)
+                            } else if (state.preferences.enableRomanization) {
+                                stringResource(R.string.lyrics_ai_processing_romaji)
+                            } else {
+                                stringResource(R.string.lyrics_ai_processing_translation)
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = Color(0xFFFAF7F2).copy(alpha = 0.88f),
                         )
                     }
                 }
