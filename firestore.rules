@@ -1,0 +1,214 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    function isValidProvider(provider) {
+      return provider is string && provider in ['LRCLIB', 'NETEASE', 'KUGOU'];
+    }
+
+    function isValidDisplayBehavior(behavior) {
+      return behavior is string &&
+        behavior in ['LEAVE_MANUAL', 'SHOW_WHEN_AVAILABLE', 'ALWAYS_SHOW', 'NEVER_SHOW'];
+    }
+
+    function isValidProviderMode(mode) {
+      return mode is string && mode in ['AUTO', 'MANUAL'];
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserCloudProfile(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.displayName is string && data.displayName.size() <= 80 &&
+        isValidStringList(data.favoriteTrackIds, 500) &&
+        isValidDisplayBehavior(data.lyricsDisplayBehavior) &&
+        isValidProviderMode(data.lyricsProviderMode) &&
+        isValidProvider(data.manualLyricsProvider) &&
+        data.romanizationEnabled is bool &&
+        data.translationIdEnabled is bool &&
+        data.lyricsOffsetMs is int && data.lyricsOffsetMs >= -10000 && data.lyricsOffsetMs <= 10000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudPlaylist(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isValidStringList(data.trackIds, 500) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudSavedLyric(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.trackTitle is string && data.trackTitle.size() >= 1 && data.trackTitle.size() <= 200 &&
+        data.artistName is string && data.artistName.size() <= 200 &&
+        data.albumName is string && data.albumName.size() <= 200 &&
+        isValidProvider(data.provider) &&
+        data.synced is bool &&
+        data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 40000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // Per-user ToneDesk cloud profile & preferences (no PII stored)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll([
+          'userId',
+          'displayName',
+          'favoriteTrackIds',
+          'lyricsDisplayBehavior',
+          'lyricsProviderMode',
+          'manualLyricsProvider',
+          'romanizationEnabled',
+          'translationIdEnabled',
+          'lyricsOffsetMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId',
+          'displayName',
+          'favoriteTrackIds',
+          'lyricsDisplayBehavior',
+          'lyricsProviderMode',
+          'manualLyricsProvider',
+          'romanizationEnabled',
+          'translationIdEnabled',
+          'lyricsOffsetMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidUserCloudProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserCloudProfile(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'favoriteTrackIds',
+          'lyricsDisplayBehavior',
+          'lyricsProviderMode',
+          'manualLyricsProvider',
+          'romanizationEnabled',
+          'translationIdEnabled',
+          'lyricsOffsetMs',
+          'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Per-user playlists subcollection
+      match /playlists/{playlistId} {
+        allow get: if isOwner(userId) && isValidId(playlistId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(playlistId) &&
+          incoming().keys().hasAll(['userId', 'name', 'trackIds', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'name', 'trackIds', 'createdAt', 'updatedAt']) &&
+          isValidCloudPlaylist(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(playlistId) &&
+          isValidCloudPlaylist(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'trackIds', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(playlistId);
+      }
+
+      // Per-user saved lyrics subcollection
+      match /savedLyrics/{lyricKey} {
+        allow get: if isOwner(userId) && isValidId(lyricKey);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(lyricKey) &&
+          incoming().keys().hasAll([
+            'userId',
+            'trackTitle',
+            'artistName',
+            'albumName',
+            'provider',
+            'synced',
+            'payload',
+            'createdAt',
+            'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId',
+            'trackTitle',
+            'artistName',
+            'albumName',
+            'provider',
+            'synced',
+            'payload',
+            'createdAt',
+            'updatedAt'
+          ]) &&
+          isValidCloudSavedLyric(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(lyricKey) &&
+          isValidCloudSavedLyric(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'trackTitle',
+            'artistName',
+            'albumName',
+            'provider',
+            'synced',
+            'payload',
+            'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(lyricKey);
+      }
+    }
+  }
+}

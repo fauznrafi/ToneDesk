@@ -227,4 +227,18 @@
     <string name="settings_status_active">Active</string>
     <string name="settings_status_needed">Setup</string>
     <string name="settings_open">Configure</string>
+    <string name="auth_subtitle">Hi-Fi DAP Player &amp; Launcher dengan sinkronisasi Cloud.</string>
+    <string name="auth_feature_playlists">Sinkronkan playlist &amp; lagu favorit</string>
+    <string name="auth_feature_lyrics">Simpan cadangan lirik pilihan di Cloud</string>
+    <string name="auth_feature_prefs">Pengaturan lirik &amp; Romaji tersinkronisasi</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_checking">Memeriksa sesi…</string>
+    <string name="auth_signing_in">Masuk ke Google…</string>
+    <string name="auth_security_note">Data Anda terlindungi per-akun di Firebase Firestore.</string>
+    <string name="settings_cloud_section">CLOUD SYNC &amp; ACCOUNT</string>
+    <string name="settings_cloud_sync_now">Sync Now</string>
+    <string name="settings_cloud_sign_out">Sign Out</string>
+    <string name="settings_cloud_optional_title">Cloud Sync (Opsional)</string>
+    <string name="settings_cloud_optional_desc">Musik lokal berjalan penuh secara offline. Masuk dengan Google jika ingin menyinkronkan playlist, favorit, lirik pilihan, dan preferensi lintas perangkat.</string>
+    <string name="settings_cloud_badge_offline">OFFLINE</string>
 </resources>

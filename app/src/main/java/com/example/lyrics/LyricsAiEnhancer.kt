@@ -104,12 +104,40 @@ object LyricsAiEnhancer {
     fun containsCjkKanaOrHangul(text: String): Boolean = text.any { ch ->
         val code = ch.code
         code in 0x3040..0x30FF || // Hiragana & Katakana
+            code in 0x3100..0x312F || // Bopomofo
             code in 0xFF66..0xFF9D || // Halfwidth Katakana
             code in 0x4E00..0x9FFF || // CJK Unified Ideographs (Japanese/Chinese)
             code in 0x3400..0x4DBF || // CJK Extension A
+            code in 0xF900..0xFAFF || // CJK Compatibility Ideographs
             code in 0xAC00..0xD7AF || // Hangul Syllables (Korean)
             code in 0x1100..0x11FF || // Hangul Jamo
             code in 0x3130..0x318F // Hangul Compatibility Jamo
+    }
+
+    private fun formatAiError(e: Exception): String {
+        val raw = e.message.orEmpty().trim()
+        val lower = raw.lowercase()
+        val detail = raw.replace(Regex("\\s+"), " ").take(110)
+        return when {
+            "app check" in lower || "appcheck" in lower || "403" in lower ->
+                "App Check error (403): ${detail.ifBlank { "Token App Check ditolak atau belum valid." }}"
+            "unknownhost" in lower || "unable to resolve" in lower || "network" in lower || "connect" in lower ->
+                "Jaringan gagal: Periksa koneksi internet Anda."
+            "429" in lower || "quota" in lower || "rate limit" in lower || "resource_exhausted" in lower ->
+                "Kuota AI sementara habis (429). Coba lagi sebentar."
+            "503" in lower || "overloaded" in lower || "unavailable" in lower || "high demand" in lower ->
+                "Server Gemini sedang sibuk (503). Coba lagi sebentar."
+            "404" in lower || "not found" in lower ->
+                "Model AI tidak ditemukan (404): $detail"
+            "400" in lower ->
+                "Permintaan AI ditolak (400): $detail"
+            e is java.io.IOException ->
+                "Koneksi terputus: ${detail.ifBlank { "Gagal menghubungi server AI." }}"
+            detail.isNotBlank() ->
+                "AI error (${e.javaClass.simpleName}): $detail"
+            else ->
+                "Gagal memproses Romaji dengan Firebase AI (${e.javaClass.simpleName})."
+        }
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
@@ -164,7 +192,11 @@ object LyricsAiEnhancer {
 
         val cacheKey = buildCacheKey(document.lines, wantRoman, wantTranslate)
         memoryCache[cacheKey]?.let { cached ->
-            return@withContext EnhanceOutcome.Enhanced(applyAnnotations(document, cached, wantRoman, wantTranslate))
+            if (cached.any { it.isNotBlank() }) {
+                return@withContext EnhanceOutcome.Enhanced(applyAnnotations(document, cached, wantRoman, wantTranslate))
+            } else {
+                memoryCache.remove(cacheKey)
+            }
         }
 
         val cacheFile = File(File(context.filesDir, CACHE_DIR_NAME), "$cacheKey.json")
@@ -173,9 +205,11 @@ object LyricsAiEnhancer {
                 val arr = JSONArray(cacheFile.readText(StandardCharsets.UTF_8))
                 List(arr.length()) { idx -> arr.optString(idx, "") }
             }.getOrNull()
-            if (cached != null && cached.size == document.lines.size) {
+            if (cached != null && cached.size == document.lines.size && cached.any { it.isNotBlank() }) {
                 memoryCache[cacheKey] = cached
                 return@withContext EnhanceOutcome.Enhanced(applyAnnotations(document, cached, wantRoman, wantTranslate))
+            } else {
+                runCatching { cacheFile.delete() }
             }
         }
 
@@ -231,6 +265,12 @@ object LyricsAiEnhancer {
                 if (idx < parsedArr.length()) parsedArr.optString(idx, "").trim() else ""
             }
 
+            if (annotations.none { it.isNotBlank() }) {
+                return@withContext EnhanceOutcome.Failed(
+                    "Gemini tidak mengembalikan teks Romaji/terjemahan. Coba tekan A/あ lagi.",
+                )
+            }
+
             memoryCache[cacheKey] = annotations
             runCatching {
                 cacheFile.parentFile?.mkdirs()
@@ -240,15 +280,12 @@ object LyricsAiEnhancer {
             EnhanceOutcome.Enhanced(applyAnnotations(document, annotations, wantRoman, wantTranslate))
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Lyric enhancement timed out after fallback attempt", e)
-            EnhanceOutcome.Failed("Waktu proses AI habis. Periksa koneksi lalu coba lagi.")
+            EnhanceOutcome.Failed("Waktu proses Firebase AI habis (timeout). Periksa koneksi lalu coba lagi.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Firebase AI lyric enhancement failed", e)
-            EnhanceOutcome.Failed(
-                e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Gagal memproses romanisasi/terjemahan lirik dengan Gemini.",
-            )
+            EnhanceOutcome.Failed(formatAiError(e))
         }
     }
 

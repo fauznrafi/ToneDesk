@@ -98,6 +98,8 @@ data class ToneDeskUiState(
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val appSearchQuery: String = "",
     val statusBannerMessage: String? = null,
+    val statusBannerIsError: Boolean = false,
+    val statusBannerSeq: Long = 0L,
     val isSafeVolumeActive: Boolean = false,
     val safeVolumeWarningMessage: String? = null,
     val isLyricsSearchVisible: Boolean = false,
@@ -682,9 +684,29 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     }
 
     private var lyricsSearchJob: kotlinx.coroutines.Job? = null
+    private var enhanceLyricsJob: kotlinx.coroutines.Job? = null
+    private var enhanceRequestId: Long = 0L
 
     fun openFullLyrics() {
         _uiState.update { it.copy(isFullLyricsVisible = true) }
+        val latest = _uiState.value
+        val track = latest.currentTrack
+        val prefs = latest.preferences
+        val needsEnhancement = track != null &&
+            !latest.lyrics.isEmpty &&
+            !latest.isEnhancingLyrics &&
+            (prefs.enableRomanization || prefs.enableTranslationId) &&
+            latest.lyrics.lines.none { !it.secondaryText.isNullOrBlank() }
+        if (needsEnhancement && track != null) {
+            launchLyricsEnhancement(
+                trackId = track.id,
+                document = latest.lyrics,
+                enableRomanization = prefs.enableRomanization,
+                enableTranslationId = prefs.enableTranslationId,
+                allowNetwork = prefs.networkFeaturesEnabled,
+                notifyIfNonCjk = false,
+            )
+        }
     }
 
     fun dismissFullLyrics() {
@@ -1191,7 +1213,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             val track = state.currentTrack
             if (track != null) {
                 if (enabled && !state.lyrics.isEmpty) {
-                    enhanceLyricsDocument(
+                    launchLyricsEnhancement(
                         trackId = track.id,
                         document = state.lyrics,
                         enableRomanization = true,
@@ -1218,7 +1240,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 if (track == null || latest.lyrics.isEmpty) {
                     showBanner("Romaji aktif. Akan otomatis tampil saat lirik CJK/JP/KR tersedia.")
                 } else {
-                    enhanceLyricsDocument(
+                    launchLyricsEnhancement(
                         trackId = track.id,
                         document = latest.lyrics,
                         enableRomanization = true,
@@ -1228,11 +1250,35 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } else {
+                enhanceLyricsJob?.cancel()
+                enhanceRequestId++
+                _uiState.update { it.copy(isEnhancingLyrics = false) }
                 if (track != null) {
                     loadLyricsFor(track)
                 }
                 showBanner("Romaji dinonaktifkan.")
             }
+        }
+    }
+
+    private fun launchLyricsEnhancement(
+        trackId: String,
+        document: LyricsDocument,
+        enableRomanization: Boolean,
+        enableTranslationId: Boolean,
+        allowNetwork: Boolean,
+        notifyIfNonCjk: Boolean = false,
+    ) {
+        enhanceLyricsJob?.cancel()
+        enhanceLyricsJob = viewModelScope.launch {
+            enhanceLyricsDocument(
+                trackId = trackId,
+                document = document,
+                enableRomanization = enableRomanization,
+                enableTranslationId = enableTranslationId,
+                allowNetwork = allowNetwork,
+                notifyIfNonCjk = notifyIfNonCjk,
+            )
         }
     }
 
@@ -1249,10 +1295,15 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         val willRunRoman = enableRomanization && hasCjk
         if (!willRunRoman && !enableTranslationId) {
             if (notifyIfNonCjk && enableRomanization && !hasCjk) {
-                showBanner("Tidak ada karakter Jepang, Korea, atau Mandarin pada lirik ini.")
+                showBanner(
+                    "Tidak ada karakter Jepang, Korea, atau Mandarin pada lirik ini.",
+                    durationMs = 3500L,
+                    isError = false,
+                )
             }
             return
         }
+        val reqId = ++enhanceRequestId
         _uiState.update { it.copy(isEnhancingLyrics = true) }
         try {
             when (
@@ -1265,19 +1316,25 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 )
             ) {
                 is LyricsAiEnhancer.EnhanceOutcome.Enhanced -> {
-                    if (lastLoadedLyricsTrackId == trackId || _uiState.value.currentTrack?.id == trackId) {
+                    if (reqId == enhanceRequestId &&
+                        (lastLoadedLyricsTrackId == trackId || _uiState.value.currentTrack?.id == trackId)
+                    ) {
                         _uiState.update { it.copy(lyrics = enhanced.document) }
                     }
                 }
                 is LyricsAiEnhancer.EnhanceOutcome.Failed -> {
-                    if (lastLoadedLyricsTrackId == trackId || _uiState.value.currentTrack?.id == trackId) {
-                        showBanner(enhanced.message)
+                    if (reqId == enhanceRequestId &&
+                        (lastLoadedLyricsTrackId == trackId || _uiState.value.currentTrack?.id == trackId)
+                    ) {
+                        showBanner(enhanced.message, durationMs = 5500L, isError = true)
                     }
                 }
                 LyricsAiEnhancer.EnhanceOutcome.Skipped -> Unit
             }
         } finally {
-            _uiState.update { it.copy(isEnhancingLyrics = false) }
+            if (reqId == enhanceRequestId) {
+                _uiState.update { it.copy(isEnhancingLyrics = false) }
+            }
         }
     }
 
@@ -1661,12 +1718,22 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { preferencesStore.setEqBands(flat) }
     }
 
-    private fun showBanner(message: String) {
+    private fun showBanner(
+        message: String,
+        durationMs: Long = 2500L,
+        isError: Boolean = false,
+    ) {
         bannerClearJob?.cancel()
-        _uiState.update { it.copy(statusBannerMessage = message) }
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = message,
+                statusBannerIsError = isError,
+                statusBannerSeq = it.statusBannerSeq + 1L,
+            )
+        }
         bannerClearJob = viewModelScope.launch {
-            delay(2500)
-            _uiState.update { it.copy(statusBannerMessage = null) }
+            delay(durationMs)
+            _uiState.update { it.copy(statusBannerMessage = null, statusBannerIsError = false) }
         }
     }
 
@@ -1832,6 +1899,24 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 }
                 if (prefs.whitelistFolderUris != lastScannedSafUris && prefs.whitelistFolderUris.isNotEmpty()) {
                     scanLibrary()
+                }
+                val latestState = _uiState.value
+                val activeTrack = latestState.currentTrack
+                if (activeTrack != null &&
+                    !latestState.lyrics.isEmpty &&
+                    !latestState.isEnhancingLyrics &&
+                    (prefs.enableRomanization || prefs.enableTranslationId) &&
+                    latestState.lyrics.lines.none { !it.secondaryText.isNullOrBlank() } &&
+                    latestState.lyrics.lines.any { LyricsAiEnhancer.containsCjkKanaOrHangul(it.text) }
+                ) {
+                    launchLyricsEnhancement(
+                        trackId = activeTrack.id,
+                        document = latestState.lyrics,
+                        enableRomanization = prefs.enableRomanization,
+                        enableTranslationId = prefs.enableTranslationId,
+                        allowNetwork = prefs.networkFeaturesEnabled,
+                        notifyIfNonCjk = false,
+                    )
                 }
             }
         }
@@ -2040,6 +2125,57 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 )
                 delay(if (state.isFullLyricsVisible && state.isPlaying) 40L else 100L)
             }
+        }
+    }
+
+    fun applyCloudProfilePreferences(
+        favoriteIds: Set<String>,
+        lyricsDisplayBehavior: LyricsDisplayBehavior,
+        lyricsProviderMode: LyricsProviderSelectionMode,
+        manualLyricsProvider: LyricsProvider,
+        enableRomanization: Boolean,
+        enableTranslationId: Boolean,
+        lyricsOffsetMs: Long,
+    ) {
+        val current = _uiState.value.preferences
+        val mergedFavorites = current.favoriteTrackIds + favoriteIds
+        val updated = current.copy(
+            favoriteTrackIds = mergedFavorites,
+            lyricsDisplayBehavior = lyricsDisplayBehavior,
+            lyricsProviderMode = lyricsProviderMode,
+            manualLyricsProvider = manualLyricsProvider,
+            enableRomanization = enableRomanization,
+            enableTranslationId = enableTranslationId,
+            lyricsOffsetMs = lyricsOffsetMs.coerceIn(-10_000L, 10_000L),
+        )
+        if (updated == current) return
+        _uiState.update { it.copy(preferences = updated) }
+        viewModelScope.launch {
+            preferencesStore.setFavoriteTrackIds(mergedFavorites)
+            preferencesStore.setLyricsDisplayBehavior(lyricsDisplayBehavior)
+            preferencesStore.setLyricsProviderMode(lyricsProviderMode)
+            preferencesStore.setManualLyricsProvider(manualLyricsProvider)
+            preferencesStore.setEnableRomanization(enableRomanization)
+            preferencesStore.setEnableTranslationId(enableTranslationId)
+            preferencesStore.setLyricsOffsetMs(lyricsOffsetMs.coerceIn(-10_000L, 10_000L))
+        }
+    }
+
+    fun applyCloudPlaylists(cloudPlaylists: List<PlaylistItem>) {
+        if (cloudPlaylists.isEmpty()) return
+        val localById = _uiState.value.playlists.associateBy { it.id }.toMutableMap()
+        var changed = false
+        cloudPlaylists.forEach { remote ->
+            val existing = localById[remote.id]
+            if (existing == null || existing.name != remote.name || existing.trackIds != remote.trackIds) {
+                localById[remote.id] = remote
+                changed = true
+            }
+        }
+        if (changed) {
+            val merged = localById.values.sortedBy { it.name.lowercase() }
+            _uiState.update { it.copy(playlists = merged) }
+            viewModelScope.launch { preferencesStore.savePlaylists(merged) }
         }
     }
 

@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,6 +36,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -215,6 +218,14 @@ fun FullLyricsScreen(
 
     val density = LocalDensity.current
 
+    // Show immediate Toast whenever a Firebase AI / Romaji error occurs while reading Full Lyrics
+    LaunchedEffect(state.statusBannerSeq) {
+        val msg = state.statusBannerMessage
+        if (state.statusBannerSeq > 0L && state.statusBannerIsError && !msg.isNullOrBlank()) {
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -256,7 +267,7 @@ fun FullLyricsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
                 .windowInsetsPadding(WindowInsets.navigationBars),
         ) {
             // 2) Minimalist Header with drag handle (swipe down to dismiss)
@@ -277,7 +288,7 @@ fun FullLyricsScreen(
                             },
                         )
                     }
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                    .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 // Drag handle pill (also tappable to close)
@@ -354,61 +365,7 @@ fun FullLyricsScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.width(2.dp))
-
-                    // Romaji toggle pill ("A/あ") synced with Settings
-                    val isRomajiEnabled = state.preferences.enableRomanization
-                    val isEnhancing = state.isEnhancingLyrics
-                    val romajiContentDesc = stringResource(R.string.cd_toggle_romaji)
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .semantics {
-                                contentDescription = romajiContentDesc
-                                role = Role.Switch
-                            }
-                            .clickable(onClick = onToggleRomanization)
-                            .testTag("full_lyrics_romaji_toggle"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (isRomajiEnabled) toneColors.activeAccent.copy(alpha = 0.22f)
-                                    else Color.White.copy(alpha = 0.08f),
-                                )
-                                .border(
-                                    width = 0.8.dp,
-                                    color = if (isRomajiEnabled) toneColors.activeAccent.copy(alpha = 0.72f)
-                                    else Color.White.copy(alpha = 0.16f),
-                                    shape = RoundedCornerShape(10.dp),
-                                )
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (isEnhancing && isRomajiEnabled) {
-                                CircularProgressIndicator(
-                                    color = toneColors.activeAccent,
-                                    strokeWidth = 1.6.dp,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                            }
-                            Text(
-                                text = stringResource(R.string.lyrics_romaji_pill),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = 0.2.sp,
-                                ),
-                                color = if (isRomajiEnabled) toneColors.activeAccent
-                                else Color.White.copy(alpha = 0.78f),
-                                maxLines = 1,
-                            )
-                        }
-                    }
+                    Spacer(modifier = Modifier.width(4.dp))
 
                     // In-App Lyrics Search action
                     IconButton(
@@ -458,42 +415,6 @@ fun FullLyricsScreen(
                             contentDescription = stringResource(R.string.cd_share_lyrics),
                             tint = Color.White.copy(alpha = 0.78f),
                             modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-
-                // Subtle inline status pill while Romaji/translation AI is processing
-                AnimatedVisibility(
-                    visible = state.isEnhancingLyrics,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(180)),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .padding(top = 8.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .border(0.6.dp, toneColors.activeAccent.copy(alpha = 0.45f), CircleShape)
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
-                            .testTag("full_lyrics_enhancing_indicator"),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            color = toneColors.activeAccent,
-                            strokeWidth = 1.6.dp,
-                            modifier = Modifier.size(12.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (state.preferences.enableRomanization && state.preferences.enableTranslationId) {
-                                stringResource(R.string.lyrics_ai_processing_both)
-                            } else if (state.preferences.enableRomanization) {
-                                stringResource(R.string.lyrics_ai_processing_romaji)
-                            } else {
-                                stringResource(R.string.lyrics_ai_processing_translation)
-                            },
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = Color(0xFFFAF7F2).copy(alpha = 0.88f),
                         )
                     }
                 }
@@ -673,81 +594,215 @@ fun FullLyricsScreen(
                 }
             }
 
-            // Compact manual Lyrics Offset (-0.5s / reset / +0.5s) strip for synced lyrics
-            if (lyrics.isSynced) {
-                val offsetSeconds = offsetMs / 1000.0
-                val offsetLabel = when {
-                    offsetMs == 0L -> "0.0s"
-                    offsetMs > 0L -> "+%.1fs".format(offsetSeconds)
-                    else -> "%.1fs".format(offsetSeconds)
-                }
-                Row(
+            // Floating status / error Snackbar directly above bottom A/あ row so Firebase AI errors are immediately visible
+            AnimatedVisibility(
+                visible = !state.statusBannerMessage.isNullOrBlank(),
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
+            ) {
+                val bannerText = state.statusBannerMessage.orEmpty()
+                val isErr = state.statusBannerIsError
+                Surface(
+                    color = if (isErr) Color(0xE63D1719) else Color(0xDC1C1C22),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .border(
+                            width = 0.8.dp,
+                            color = if (isErr) Color(0xFFFF6B6B).copy(alpha = 0.72f)
+                            else Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .testTag("full_lyrics_status_snackbar"),
                 ) {
                     Text(
-                        text = stringResource(R.string.settings_lyrics_offset).uppercase(),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            letterSpacing = 1.0.sp,
-                        ),
-                        color = Color.White.copy(alpha = 0.50f),
+                        text = bannerText,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = if (isErr) Color(0xFFFFD6D6) else Color(0xFFFAF7F2),
+                        textAlign = TextAlign.Start,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .clickable { onAdjustLyricsOffset(-500L) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                            .testTag("full_lyrics_offset_minus"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "−0.5s",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = Color.White.copy(alpha = 0.82f),
-                        )
-                    }
+                }
+            }
+
+            // Inline compact loading pill right above the bottom A/あ button while Romaji/translation AI is processing
+            AnimatedVisibility(
+                visible = state.isEnhancingLyrics,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .padding(start = 16.dp, bottom = 2.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .border(0.6.dp, toneColors.activeAccent.copy(alpha = 0.55f), CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .testTag("full_lyrics_enhancing_indicator"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        color = toneColors.activeAccent,
+                        strokeWidth = 1.6.dp,
+                        modifier = Modifier.size(12.dp),
+                    )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Box(
+                    Text(
+                        text = if (state.preferences.enableRomanization && state.preferences.enableTranslationId) {
+                            stringResource(R.string.lyrics_ai_processing_both)
+                        } else if (state.preferences.enableRomanization) {
+                            stringResource(R.string.lyrics_ai_processing_romaji)
+                        } else {
+                            stringResource(R.string.lyrics_ai_processing_translation)
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = Color(0xFFFAF7F2).copy(alpha = 0.90f),
+                    )
+                }
+            }
+
+            // Bottom utility row: Romaji ("A/あ") toggle pill aligned with Lyrics Offset (-0.5s / 0.0s / +0.5s) above seekbar
+            val isRomajiEnabled = state.preferences.enableRomanization
+            val isEnhancing = state.isEnhancingLyrics
+            val romajiContentDesc = stringResource(R.string.cd_toggle_romaji)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = if (lyrics.isSynced) Arrangement.SpaceBetween else Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Thumb-reachable Romaji toggle pill ("A/あ") synced with Settings
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .semantics {
+                            contentDescription = romajiContentDesc
+                            role = Role.Switch
+                        }
+                        .clickable(onClick = onToggleRomanization)
+                        .testTag("full_lyrics_romaji_toggle"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onResetLyricsOffset)
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                            .testTag("full_lyrics_offset_value"),
-                        contentAlignment = Alignment.Center,
+                            .background(
+                                if (isRomajiEnabled) toneColors.activeAccent.copy(alpha = 0.22f)
+                                else Color.White.copy(alpha = 0.08f),
+                            )
+                            .border(
+                                width = 0.8.dp,
+                                color = if (isRomajiEnabled) toneColors.activeAccent.copy(alpha = 0.72f)
+                                else Color.White.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(10.dp),
+                            )
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (isEnhancing && isRomajiEnabled) {
+                            CircularProgressIndicator(
+                                color = toneColors.activeAccent,
+                                strokeWidth = 1.6.dp,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
                         Text(
-                            text = offsetLabel,
+                            text = stringResource(R.string.lyrics_romaji_pill),
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.2.sp,
                             ),
-                            color = if (offsetMs != 0L) toneColors.activeAccent else Color.White.copy(alpha = 0.72f),
+                            color = if (isRomajiEnabled) toneColors.activeAccent
+                            else Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
                         )
                     }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .clickable { onAdjustLyricsOffset(500L) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                            .testTag("full_lyrics_offset_plus"),
-                        contentAlignment = Alignment.Center,
+                }
+
+                // Compact manual Lyrics Offset (-0.5s / reset / +0.5s) cluster for synced lyrics
+                if (lyrics.isSynced) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val offsetSeconds = offsetMs / 1000.0
+                    val offsetLabel = when {
+                        offsetMs == 0L -> "0.0s"
+                        offsetMs > 0L -> "+%.1fs".format(offsetSeconds)
+                        else -> "%.1fs".format(offsetSeconds)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "+0.5s",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                            color = Color.White.copy(alpha = 0.82f),
+                            text = stringResource(R.string.settings_lyrics_offset).uppercase(),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 9.5.sp,
+                                letterSpacing = 0.7.sp,
+                            ),
+                            color = Color.White.copy(alpha = 0.50f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { onAdjustLyricsOffset(-500L) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .testTag("full_lyrics_offset_minus"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "−0.5s",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                color = Color.White.copy(alpha = 0.82f),
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onResetLyricsOffset)
+                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                                .testTag("full_lyrics_offset_value"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = offsetLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = if (offsetMs != 0L) toneColors.activeAccent else Color.White.copy(alpha = 0.72f),
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable { onAdjustLyricsOffset(500L) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .testTag("full_lyrics_offset_plus"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "+0.5s",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                color = Color.White.copy(alpha = 0.82f),
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-tonedesk-2883fbe7-3c93-4a18-80b7-48a4b2795c35</string>
     <string name="recaptcha_site_key" translatable="false">6LeviVYuAAAAAFqOJ9XUe30QGnW05OAFmgUwmCh1</string>
 </resources>

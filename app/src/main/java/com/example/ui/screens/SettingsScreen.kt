@@ -100,6 +100,7 @@ fun SettingsScreen(
     onOpenSignalPath: () -> Unit,
     onOpenAndroidMainSettings: () -> Unit,
     onNetworkFeaturesChange: (Boolean) -> Unit,
+    cloudAccountCard: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     BackHandler { onBack() }
@@ -150,6 +151,8 @@ fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            cloudAccountCard?.invoke()
+
             // 1) Volume Control Card (Volume Steps + Screen-off volume behavior)
             Surface(
                 color = MaterialTheme.colorScheme.surface,

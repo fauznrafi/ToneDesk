@@ -28,18 +28,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.firebase.ToneDeskCloudRepository
 import com.example.media.LocalLibraryRepository
 import com.example.model.DapTab
+import com.example.model.PlaylistItem
 import com.example.model.TrackClickBehavior
 import com.example.system.LockScreenController
 import com.example.system.configureAppCheck
@@ -47,6 +56,8 @@ import com.example.ui.components.DapBottomDock
 import com.example.ui.components.DapStatusBar
 import com.example.ui.components.LibraryFoldersDialog
 import com.example.ui.components.MiniPlayerBar
+import com.example.ui.screens.CloudAccountCard
+import com.example.ui.screens.CloudSignInCard
 import com.example.ui.screens.FullLyricsScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.LockScreenOverlay
@@ -55,8 +66,16 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SignalPathScreen
 import com.example.ui.screens.SoundScreen
 import com.example.ui.screens.StreamScreen
+import com.example.ui.screens.onGoogleSignInClicked
+import com.example.ui.screens.signOutWithCredentialManager
 import com.example.ui.theme.ToneDeskTheme
+import com.example.viewmodel.CloudStreamState
+import com.example.viewmodel.ToneDeskCloudSyncViewModel
 import com.example.viewmodel.ToneDeskViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
 
@@ -160,33 +179,263 @@ class MainActivity : ComponentActivity() {
 
             var showLibraryFoldersDialog by remember { mutableStateOf(false) }
 
+            val auth = remember { Firebase.auth }
+            var currentUser by remember { mutableStateOf(auth.currentUser) }
+            DisposableEffect(auth) {
+                val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                    currentUser = firebaseAuth.currentUser
+                }
+                auth.addAuthStateListener(listener)
+                onDispose { auth.removeAuthStateListener(listener) }
+            }
+
             ToneDeskTheme(mode = state.preferences.themeMode) {
-                ToneDeskRoot(
-                    state = state,
-                    viewModel = viewModel,
-                    onRequestAudioPermission = {
-                        audioPermissionLauncher.launch(LocalLibraryRepository.requiredAudioPermission())
-                    },
-                    onPickAudioFile = {
-                        openAudioFileLauncher.launch(arrayOf("audio/*"))
-                    },
-                    onAttachLrcFile = {
-                        attachLrcLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
-                    },
-                    onOpenLibraryFolders = { showLibraryFoldersDialog = true },
-                    onDismissLockScreen = {
-                        LockScreenController.dismissKeyguardAndRun(
-                            activity = this@MainActivity,
-                            onUnlocked = { viewModel.dismissLockScreen() },
+                val credentialManager = remember(this@MainActivity) {
+                    CredentialManager.create(this@MainActivity)
+                }
+                val authScope = rememberCoroutineScope()
+                var isSigningIn by remember { mutableStateOf(false) }
+                var signInError by remember { mutableStateOf<String?>(null) }
+
+                val activeUser = currentUser
+                if (activeUser == null) {
+                    ToneDeskRoot(
+                        state = state,
+                        viewModel = viewModel,
+                        onRequestAudioPermission = {
+                            audioPermissionLauncher.launch(LocalLibraryRepository.requiredAudioPermission())
+                        },
+                        onPickAudioFile = {
+                            openAudioFileLauncher.launch(arrayOf("audio/*"))
+                        },
+                        onAttachLrcFile = {
+                            attachLrcLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+                        },
+                        onOpenLibraryFolders = { showLibraryFoldersDialog = true },
+                        onDismissLockScreen = {
+                            LockScreenController.dismissKeyguardAndRun(
+                                activity = this@MainActivity,
+                                onUnlocked = { viewModel.dismissLockScreen() },
+                            )
+                        },
+                        onLaunchExternalApp = { packageName ->
+                            LockScreenController.dismissKeyguardAndRun(
+                                activity = this@MainActivity,
+                                onUnlocked = { viewModel.launchExternalApp(packageName) },
+                            )
+                        },
+                        onDeletePlaylistSynced = viewModel::deletePlaylist,
+                        onApplySearchedLyricSynced = viewModel::applySearchedLyric,
+                        cloudAccountCard = {
+                            CloudSignInCard(
+                                isLoading = isSigningIn,
+                                errorMessage = signInError,
+                                onSignInClick = {
+                                    signInError = null
+                                    isSigningIn = true
+                                    onGoogleSignInClicked(
+                                        context = this@MainActivity,
+                                        credentialManager = credentialManager,
+                                        onAuthSuccess = {
+                                            isSigningIn = false
+                                            signInError = null
+                                            currentUser = auth.currentUser
+                                        },
+                                        onAuthError = { msg ->
+                                            isSigningIn = false
+                                            signInError = msg
+                                        },
+                                        scope = authScope,
+                                        onAuthCancelled = {
+                                            isSigningIn = false
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                } else {
+                    val uid = activeUser.uid
+                    key(uid) {
+                        val databaseId = remember {
+                            applicationContext.getString(R.string.firestore_database_id)
+                        }
+                        val cloudSyncViewModel: ToneDeskCloudSyncViewModel = viewModel(
+                            key = uid,
+                            factory = viewModelFactory {
+                                initializer {
+                                    val db = FirebaseFirestore.getInstance(databaseId)
+                                    ToneDeskCloudSyncViewModel(
+                                        repository = ToneDeskCloudRepository(db = db, auth = auth),
+                                        currentUserId = uid,
+                                    )
+                                }
+                            },
                         )
-                    },
-                    onLaunchExternalApp = { packageName ->
-                        LockScreenController.dismissKeyguardAndRun(
-                            activity = this@MainActivity,
-                            onUnlocked = { viewModel.launchExternalApp(packageName) },
+
+                        val profileState by cloudSyncViewModel.profileState.collectAsStateWithLifecycle()
+                        val playlistsState by cloudSyncViewModel.playlistsState.collectAsStateWithLifecycle()
+                        val isSyncing by cloudSyncViewModel.isSyncing.collectAsStateWithLifecycle()
+                        val lastSyncLabel by cloudSyncViewModel.lastSyncLabel.collectAsStateWithLifecycle()
+
+                        var hasLoadedCloudProfile by remember { mutableStateOf(false) }
+                        var lastSyncedProfileKey by remember { mutableStateOf<Any?>(null) }
+
+                        LaunchedEffect(profileState) {
+                            val resolved = profileState as? CloudStreamState.Success ?: return@LaunchedEffect
+                            val remote = resolved.data
+                            if (remote != null) {
+                                val behavior = ToneDeskCloudRepository.parseDisplayBehavior(remote.lyricsDisplayBehavior)
+                                val mode = ToneDeskCloudRepository.parseProviderMode(remote.lyricsProviderMode)
+                                val provider = ToneDeskCloudRepository.parseProvider(remote.manualLyricsProvider)
+                                val remoteKey = listOf(
+                                    state.preferences.favoriteTrackIds + remote.favoriteTrackIds.toSet(),
+                                    behavior,
+                                    mode,
+                                    provider,
+                                    remote.romanizationEnabled,
+                                    remote.translationIdEnabled,
+                                    remote.lyricsOffsetMs.coerceIn(-10_000L, 10_000L),
+                                )
+                                lastSyncedProfileKey = remoteKey
+                                viewModel.applyCloudProfilePreferences(
+                                    favoriteIds = remote.favoriteTrackIds.toSet(),
+                                    lyricsDisplayBehavior = behavior,
+                                    lyricsProviderMode = mode,
+                                    manualLyricsProvider = provider,
+                                    enableRomanization = remote.romanizationEnabled,
+                                    enableTranslationId = remote.translationIdEnabled,
+                                    lyricsOffsetMs = remote.lyricsOffsetMs,
+                                )
+                            }
+                            hasLoadedCloudProfile = true
+                        }
+
+                        var hasLoadedCloudPlaylists by remember { mutableStateOf(false) }
+                        var syncedPlaylistSnapshot by remember { mutableStateOf<Map<String, Pair<String, List<String>>>>(emptyMap()) }
+                        LaunchedEffect(playlistsState) {
+                            val resolved = playlistsState as? CloudStreamState.Success ?: return@LaunchedEffect
+                            val mapped = resolved.data.map { cloud ->
+                                PlaylistItem(
+                                    id = cloud.id,
+                                    name = cloud.name,
+                                    trackIds = cloud.trackIds,
+                                    createdAtMs = cloud.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                                )
+                            }
+                            if (mapped.isNotEmpty()) {
+                                syncedPlaylistSnapshot = syncedPlaylistSnapshot + mapped.associate {
+                                    it.id to (it.name to it.trackIds)
+                                }
+                                viewModel.applyCloudPlaylists(mapped)
+                            }
+                            hasLoadedCloudPlaylists = true
+                        }
+
+                        val prefs = state.preferences
+                        val currentProfileKey = remember(
+                            prefs.favoriteTrackIds,
+                            prefs.lyricsDisplayBehavior,
+                            prefs.lyricsProviderMode,
+                            prefs.manualLyricsProvider,
+                            prefs.enableRomanization,
+                            prefs.enableTranslationId,
+                            prefs.lyricsOffsetMs,
+                        ) {
+                            listOf(
+                                prefs.favoriteTrackIds,
+                                prefs.lyricsDisplayBehavior,
+                                prefs.lyricsProviderMode,
+                                prefs.manualLyricsProvider,
+                                prefs.enableRomanization,
+                                prefs.enableTranslationId,
+                                prefs.lyricsOffsetMs,
+                            )
+                        }
+
+                        LaunchedEffect(hasLoadedCloudProfile, currentProfileKey, prefs.networkFeaturesEnabled) {
+                            if (!hasLoadedCloudProfile || !prefs.networkFeaturesEnabled) return@LaunchedEffect
+                            if (currentProfileKey == lastSyncedProfileKey) return@LaunchedEffect
+                            lastSyncedProfileKey = currentProfileKey
+                            cloudSyncViewModel.syncProfileQuietly(
+                                displayName = activeUser.displayName.orEmpty(),
+                                prefs = prefs,
+                            )
+                        }
+
+                        LaunchedEffect(hasLoadedCloudPlaylists, state.playlists, prefs.networkFeaturesEnabled) {
+                            if (!hasLoadedCloudPlaylists || !prefs.networkFeaturesEnabled) return@LaunchedEffect
+                            val currentMap = state.playlists.associate { it.id to (it.name to it.trackIds) }
+                            state.playlists.forEach { playlist ->
+                                val prev = syncedPlaylistSnapshot[playlist.id]
+                                if (prev == null || prev != (playlist.name to playlist.trackIds)) {
+                                    cloudSyncViewModel.syncPlaylistQuietly(playlist)
+                                }
+                            }
+                            syncedPlaylistSnapshot = currentMap
+                        }
+
+                        ToneDeskRoot(
+                            state = state,
+                            viewModel = viewModel,
+                            onRequestAudioPermission = {
+                                audioPermissionLauncher.launch(LocalLibraryRepository.requiredAudioPermission())
+                            },
+                            onPickAudioFile = {
+                                openAudioFileLauncher.launch(arrayOf("audio/*"))
+                            },
+                            onAttachLrcFile = {
+                                attachLrcLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+                            },
+                            onOpenLibraryFolders = { showLibraryFoldersDialog = true },
+                            onDismissLockScreen = {
+                                LockScreenController.dismissKeyguardAndRun(
+                                    activity = this@MainActivity,
+                                    onUnlocked = { viewModel.dismissLockScreen() },
+                                )
+                            },
+                            onLaunchExternalApp = { packageName ->
+                                LockScreenController.dismissKeyguardAndRun(
+                                    activity = this@MainActivity,
+                                    onUnlocked = { viewModel.launchExternalApp(packageName) },
+                                )
+                            },
+                            onDeletePlaylistSynced = { playlistId ->
+                                viewModel.deletePlaylist(playlistId)
+                                if (state.preferences.networkFeaturesEnabled) {
+                                    cloudSyncViewModel.deleteCloudPlaylist(playlistId)
+                                }
+                            },
+                            onApplySearchedLyricSynced = { result ->
+                                viewModel.applySearchedLyric(result)
+                                if (state.preferences.networkFeaturesEnabled) {
+                                    cloudSyncViewModel.syncSavedLyric(result)
+                                }
+                            },
+                            cloudAccountCard = {
+                                CloudAccountCard(
+                                    userDisplayName = activeUser.displayName,
+                                    userEmail = activeUser.email,
+                                    isSyncing = isSyncing,
+                                    lastSyncLabel = lastSyncLabel,
+                                    onSyncNow = {
+                                        cloudSyncViewModel.syncAll(
+                                            displayName = activeUser.displayName.orEmpty(),
+                                            prefs = state.preferences,
+                                            playlists = state.playlists,
+                                        )
+                                    },
+                                    onSignOut = {
+                                        signOutWithCredentialManager(
+                                            credentialManager = credentialManager,
+                                            scope = authScope,
+                                        )
+                                    },
+                                )
+                            },
                         )
-                    },
-                )
+                    }
+                }
 
                 if (showLibraryFoldersDialog) {
                     LibraryFoldersDialog(
@@ -279,6 +528,9 @@ private fun ToneDeskRoot(
     onOpenLibraryFolders: () -> Unit,
     onDismissLockScreen: () -> Unit,
     onLaunchExternalApp: (String) -> Unit,
+    onDeletePlaylistSynced: (String) -> Unit,
+    onApplySearchedLyricSynced: (com.example.lyrics.OnlineLyricsClient.LyricSearchResult) -> Unit,
+    cloudAccountCard: @Composable () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -356,7 +608,7 @@ private fun ToneDeskRoot(
                             },
                             onPlayNext = viewModel::playTrackNext,
                             onCreatePlaylist = viewModel::createPlaylist,
-                            onDeletePlaylist = viewModel::deletePlaylist,
+                            onDeletePlaylist = onDeletePlaylistSynced,
                             onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
                             onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
                             onOpenLibraryFolders = onOpenLibraryFolders,
@@ -424,6 +676,7 @@ private fun ToneDeskRoot(
                             onOpenSignalPath = viewModel::openSignalPath,
                             onOpenAndroidMainSettings = viewModel::openAndroidMainSettings,
                             onNetworkFeaturesChange = viewModel::setNetworkFeaturesEnabled,
+                            cloudAccountCard = cloudAccountCard,
                         )
                     }
                 }
@@ -473,7 +726,7 @@ private fun ToneDeskRoot(
                 onDismissLyricsSearch = viewModel::dismissLyricsSearch,
                 onLyricsSearchQueryChange = viewModel::updateLyricsSearchQuery,
                 onSubmitLyricsSearch = viewModel::submitLyricsSearch,
-                onApplySearchedLyric = viewModel::applySearchedLyric,
+                onApplySearchedLyric = onApplySearchedLyricSynced,
                 onToggleRomanization = viewModel::toggleRomanizationFromLyrics,
             )
         }

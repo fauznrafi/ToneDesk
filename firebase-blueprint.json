@@ -1,0 +1,174 @@
+{
+  "entities": {
+    "UserCloudProfile": {
+      "title": "UserCloudProfile",
+      "description": "Synced ToneDesk user preferences and favorite track IDs (no PII stored).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Optional non-sensitive display name shown in ToneDesk settings (0-80 chars)."
+        },
+        "favoriteTrackIds": {
+          "type": "array",
+          "description": "Bounded list of up to 500 favorited track IDs."
+        },
+        "lyricsDisplayBehavior": {
+          "type": "string",
+          "enum": ["LEAVE_MANUAL", "SHOW_WHEN_AVAILABLE", "ALWAYS_SHOW", "NEVER_SHOW"],
+          "description": "Inline lyrics display mode on the Main Player."
+        },
+        "lyricsProviderMode": {
+          "type": "string",
+          "enum": ["AUTO", "MANUAL"],
+          "description": "Auto fallback or manual lyrics provider selection mode."
+        },
+        "manualLyricsProvider": {
+          "type": "string",
+          "enum": ["LRCLIB", "NETEASE", "KUGOU"],
+          "description": "Preferred manual lyrics provider."
+        },
+        "romanizationEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic CJK/JP/KR Romaji display is enabled."
+        },
+        "translationIdEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic Indonesian lyrics translation is enabled."
+        },
+        "lyricsOffsetMs": {
+          "type": "integer",
+          "description": "Manual lyrics sync offset in milliseconds (-10000 to 10000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on write."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "favoriteTrackIds",
+        "lyricsDisplayBehavior",
+        "lyricsProviderMode",
+        "manualLyricsProvider",
+        "romanizationEnabled",
+        "translationIdEnabled",
+        "lyricsOffsetMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudPlaylist": {
+      "title": "CloudPlaylist",
+      "description": "User-created music playlist synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Playlist name (1-100 chars)."
+        },
+        "trackIds": {
+          "type": "array",
+          "description": "Bounded list of up to 500 track IDs in playlist order."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on write."
+        }
+      },
+      "required": ["userId", "name", "trackIds", "createdAt", "updatedAt"]
+    },
+    "CloudSavedLyric": {
+      "title": "CloudSavedLyric",
+      "description": "User-selected synced or plain lyrics saved from In-App Lyrics Search.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "trackTitle": {
+          "type": "string",
+          "description": "Track title (1-200 chars)."
+        },
+        "artistName": {
+          "type": "string",
+          "description": "Artist name (0-200 chars)."
+        },
+        "albumName": {
+          "type": "string",
+          "description": "Album name (0-200 chars)."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["LRCLIB", "NETEASE", "KUGOU"],
+          "description": "Source lyrics provider."
+        },
+        "synced": {
+          "type": "boolean",
+          "description": "True if payload contains LRC timestamps."
+        },
+        "payload": {
+          "type": "string",
+          "description": "Raw LRC or plain lyrics text (1-40000 chars)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on write."
+        }
+      },
+      "required": [
+        "userId",
+        "trackTitle",
+        "artistName",
+        "albumName",
+        "provider",
+        "synced",
+        "payload",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserCloudProfile" },
+      "description": "Per-user ToneDesk synced preferences and favorites."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "CloudPlaylist" },
+      "description": "Per-user synced playlists."
+    },
+    "/users/{userId}/savedLyrics/{lyricKey}": {
+      "schema": { "$ref": "CloudSavedLyric" },
+      "description": "Per-user cloud backup of selected lyrics."
+    }
+  }
+}
