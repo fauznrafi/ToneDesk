@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -73,32 +75,68 @@ import com.example.viewmodel.CloudStreamState
 import com.example.viewmodel.ToneDeskCloudSyncViewModel
 import com.example.viewmodel.ToneDeskViewModel
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+
+private const val TAG = "MainActivity"
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ToneDeskViewModel by viewModels()
     private var screenReceiver: BroadcastReceiver? = null
+    private var startupWarningMessage: String? = null
+
+    private fun showStartupToast(message: String) {
+        Log.w(TAG, message)
+        runCatching {
+            Toast.makeText(this, message.take(120), Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Configure Firebase App Check with launch intent before any UI or Firebase operations
-        configureAppCheck(this, intent)
-
-        enableEdgeToEdge()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        // 1) Configure Firebase App Check safely so missing config/linkage errors never force-close startup
+        startupWarningMessage = try {
+            configureAppCheck(this, intent)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unexpected error during App Check setup", t)
+            "Firebase init error: ${t.localizedMessage ?: t.javaClass.simpleName}"
         }
 
-        screenReceiver = LockScreenController.registerScreenStateReceiver(this)
-        handleLockScreenIntent(intent)
+        try {
+            enableEdgeToEdge()
+        } catch (t: Throwable) {
+            Log.w(TAG, "enableEdgeToEdge failed", t)
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "setShowWhenLocked failed", t)
+        }
+
+        screenReceiver = try {
+            LockScreenController.registerScreenStateReceiver(this)
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerScreenStateReceiver failed", t)
+            null
+        }
+        try {
+            handleLockScreenIntent(intent)
+        } catch (t: Throwable) {
+            Log.w(TAG, "handleLockScreenIntent failed", t)
+        }
+
+        startupWarningMessage?.let { showStartupToast(it) }
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -179,26 +217,102 @@ class MainActivity : ComponentActivity() {
 
             var showLibraryFoldersDialog by remember { mutableStateOf(false) }
 
-            val auth = remember { Firebase.auth }
-            var currentUser by remember { mutableStateOf(auth.currentUser) }
-            DisposableEffect(auth) {
-                val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-                    currentUser = firebaseAuth.currentUser
+            // Render Home/Library immediately in offline mode; initialize FirebaseAuth/Firestore safely afterwards
+            var authInstance by remember { mutableStateOf<FirebaseAuth?>(null) }
+            var currentUser by remember { mutableStateOf<FirebaseUser?>(null) }
+            var firebaseInitError by remember { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(Unit) {
+                try {
+                    val hasApp = if (FirebaseApp.getApps(applicationContext).isEmpty()) {
+                        FirebaseApp.initializeApp(applicationContext) != null
+                    } else {
+                        true
+                    }
+                    if (!hasApp) {
+                        val msg = "Firebase unavailable (offline mode)"
+                        firebaseInitError = msg
+                        return@LaunchedEffect
+                    }
+                    val auth = Firebase.auth
+                    authInstance = auth
+                    currentUser = auth.currentUser
+                } catch (t: Throwable) {
+                    val msg = "Firebase Auth error: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                    Log.e(TAG, msg, t)
+                    firebaseInitError = msg
+                    showStartupToast(msg)
                 }
-                auth.addAuthStateListener(listener)
-                onDispose { auth.removeAuthStateListener(listener) }
+            }
+
+            DisposableEffect(authInstance) {
+                val auth = authInstance ?: return@DisposableEffect onDispose {}
+                val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                    currentUser = try {
+                        firebaseAuth.currentUser
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "AuthStateListener failed", t)
+                        null
+                    }
+                }
+                try {
+                    auth.addAuthStateListener(listener)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "addAuthStateListener failed", t)
+                }
+                onDispose {
+                    try {
+                        auth.removeAuthStateListener(listener)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "removeAuthStateListener failed", t)
+                    }
+                }
             }
 
             ToneDeskTheme(mode = state.preferences.themeMode) {
                 val credentialManager = remember(this@MainActivity) {
-                    CredentialManager.create(this@MainActivity)
+                    try {
+                        CredentialManager.create(this@MainActivity)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "CredentialManager unavailable", t)
+                        null
+                    }
                 }
                 val authScope = rememberCoroutineScope()
                 var isSigningIn by remember { mutableStateOf(false) }
                 var signInError by remember { mutableStateOf<String?>(null) }
 
                 val activeUser = currentUser
-                if (activeUser == null) {
+                val activeAuth = authInstance
+                val firestoreDb: FirebaseFirestore? = remember(activeUser?.uid) {
+                    if (activeUser == null || activeAuth == null) {
+                        null
+                    } else {
+                        try {
+                            val resId = applicationContext.resources.getIdentifier(
+                                "firestore_database_id",
+                                "string",
+                                applicationContext.packageName,
+                            )
+                            val databaseId = if (resId != 0) {
+                                applicationContext.getString(resId).trim()
+                            } else {
+                                ""
+                            }
+                            if (databaseId.isEmpty()) {
+                                throw IllegalStateException("firestore_database_id resource missing")
+                            }
+                            FirebaseFirestore.getInstance(databaseId)
+                        } catch (t: Throwable) {
+                            val msg = "Firestore error: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                            Log.e(TAG, msg, t)
+                            showStartupToast(msg)
+                            null
+                        }
+                    }
+                }
+
+                if (activeUser == null || activeAuth == null || firestoreDb == null) {
                     ToneDeskRoot(
                         state = state,
                         viewModel = viewModel,
@@ -229,17 +343,26 @@ class MainActivity : ComponentActivity() {
                         cloudAccountCard = {
                             CloudSignInCard(
                                 isLoading = isSigningIn,
-                                errorMessage = signInError,
+                                errorMessage = signInError ?: firebaseInitError,
                                 onSignInClick = {
+                                    val cm = credentialManager
+                                    if (cm == null) {
+                                        signInError = "Google Sign-In tidak tersedia di perangkat ini."
+                                        return@CloudSignInCard
+                                    }
+                                    if (authInstance == null) {
+                                        signInError = firebaseInitError ?: "Firebase Auth belum siap."
+                                        return@CloudSignInCard
+                                    }
                                     signInError = null
                                     isSigningIn = true
                                     onGoogleSignInClicked(
                                         context = this@MainActivity,
-                                        credentialManager = credentialManager,
+                                        credentialManager = cm,
                                         onAuthSuccess = {
                                             isSigningIn = false
                                             signInError = null
-                                            currentUser = auth.currentUser
+                                            currentUser = runCatching { authInstance?.currentUser }.getOrNull()
                                         },
                                         onAuthError = { msg ->
                                             isSigningIn = false
@@ -257,16 +380,12 @@ class MainActivity : ComponentActivity() {
                 } else {
                     val uid = activeUser.uid
                     key(uid) {
-                        val databaseId = remember {
-                            applicationContext.getString(R.string.firestore_database_id)
-                        }
                         val cloudSyncViewModel: ToneDeskCloudSyncViewModel = viewModel(
                             key = uid,
                             factory = viewModelFactory {
                                 initializer {
-                                    val db = FirebaseFirestore.getInstance(databaseId)
                                     ToneDeskCloudSyncViewModel(
-                                        repository = ToneDeskCloudRepository(db = db, auth = auth),
+                                        repository = ToneDeskCloudRepository(db = firestoreDb, auth = activeAuth),
                                         currentUserId = uid,
                                     )
                                 }
@@ -426,10 +545,15 @@ class MainActivity : ComponentActivity() {
                                         )
                                     },
                                     onSignOut = {
-                                        signOutWithCredentialManager(
-                                            credentialManager = credentialManager,
-                                            scope = authScope,
-                                        )
+                                        val cm = credentialManager
+                                        if (cm != null) {
+                                            signOutWithCredentialManager(
+                                                credentialManager = cm,
+                                                scope = authScope,
+                                            )
+                                        } else {
+                                            runCatching { activeAuth.signOut() }
+                                        }
                                     },
                                 )
                             },
