@@ -5,6 +5,7 @@ import android.util.Log
 import com.example.model.LyricLine
 import com.example.model.LyricsDocument
 import com.example.system.AppLogger
+import com.example.system.awaitOrConfigureAppCheck
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
@@ -221,7 +222,8 @@ object LyricsAiEnhancer {
             return@withContext EnhanceOutcome.Failed(msg)
         }
 
-        // Ensure FirebaseApp is initialized before accessing Firebase.ai (e.g., if process started offline)
+        // Ensure FirebaseApp & App Check finish background init before accessing Firebase.ai
+        awaitOrConfigureAppCheck(context)
         if (!AppLogger.ensureFirebaseInitialized(context, TAG)) {
             val msg = "Firebase belum siap di build APK ini (google-services.json tidak ditemukan atau gagal inisialisasi). Cek Settings → Debug / Error Logs."
             return@withContext EnhanceOutcome.Failed(msg)

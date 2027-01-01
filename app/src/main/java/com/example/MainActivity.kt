@@ -54,7 +54,9 @@ import com.example.model.PlaylistItem
 import com.example.model.TrackClickBehavior
 import com.example.system.AppLogger
 import com.example.system.LockScreenController
-import com.example.system.configureAppCheck
+import com.example.system.ensureAppCheckReadyAsync
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.ui.components.DapBottomDock
 import com.example.ui.components.DapStatusBar
 import com.example.ui.components.LibraryFoldersDialog
@@ -92,21 +94,15 @@ class MainActivity : ComponentActivity() {
 
     private fun showStartupToast(message: String) {
         AppLogger.warn(TAG, message)
-        runCatching {
-            Toast.makeText(this, message.take(120), Toast.LENGTH_SHORT).show()
+        runOnUiThread {
+            runCatching {
+                Toast.makeText(this, message.take(120), Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // 1) Configure Firebase App Check safely so missing config/linkage errors never force-close startup
-        startupWarningMessage = try {
-            configureAppCheck(this, intent)
-        } catch (t: Throwable) {
-            AppLogger.error(TAG, "Unexpected error during App Check setup", t)
-            "Firebase init error: ${t.localizedMessage ?: t.javaClass.simpleName}"
-        }
 
         try {
             enableEdgeToEdge()
@@ -136,8 +132,6 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Log.w(TAG, "handleLockScreenIntent failed", t)
         }
-
-        startupWarningMessage?.let { showStartupToast(it) }
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -179,7 +173,7 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.RequestPermission(),
             ) { granted ->
                 viewModel.refreshPermissionsAndState()
-                if (granted) viewModel.scanLibrary()
+                if (granted) viewModel.scanLibrary(forceRescan = true)
             }
 
             val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -225,12 +219,25 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 try {
-                    val hasApp = AppLogger.ensureFirebaseInitialized(applicationContext, TAG)
-                    if (!hasApp) {
+                    val (appCheckWarn, auth) = withContext(Dispatchers.IO) {
+                        val warn = try {
+                            ensureAppCheckReadyAsync(applicationContext, intent)
+                        } catch (t: Throwable) {
+                            AppLogger.error(TAG, "Unexpected error during App Check setup", t)
+                            "Firebase init error: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                        }
+                        val hasApp = AppLogger.ensureFirebaseInitialized(applicationContext, TAG)
+                        val resolvedAuth = if (hasApp) Firebase.auth else null
+                        warn to resolvedAuth
+                    }
+                    if (!appCheckWarn.isNullOrBlank()) {
+                        startupWarningMessage = appCheckWarn
+                        showStartupToast(appCheckWarn)
+                    }
+                    if (auth == null) {
                         firebaseInitError = "Firebase unavailable (offline mode)"
                         return@LaunchedEffect
                     }
-                    val auth = Firebase.auth
                     authInstance = auth
                     currentUser = auth.currentUser
                 } catch (t: Throwable) {
@@ -280,10 +287,14 @@ class MainActivity : ComponentActivity() {
 
                 val activeUser = currentUser
                 val activeAuth = authInstance
-                val firestoreDb: FirebaseFirestore? = remember(activeUser?.uid) {
+                var firestoreDb by remember { mutableStateOf<FirebaseFirestore?>(null) }
+
+                LaunchedEffect(activeUser?.uid, activeAuth) {
                     if (activeUser == null || activeAuth == null) {
-                        null
-                    } else {
+                        firestoreDb = null
+                        return@LaunchedEffect
+                    }
+                    firestoreDb = withContext(Dispatchers.IO) {
                         try {
                             val resId = applicationContext.resources.getIdentifier(
                                 "firestore_database_id",
@@ -308,7 +319,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (activeUser == null || activeAuth == null || firestoreDb == null) {
+                val activeFirestore = firestoreDb
+                if (activeUser == null || activeAuth == null || activeFirestore == null) {
                     ToneDeskRoot(
                         state = state,
                         viewModel = viewModel,
@@ -381,7 +393,7 @@ class MainActivity : ComponentActivity() {
                             factory = viewModelFactory {
                                 initializer {
                                     ToneDeskCloudSyncViewModel(
-                                        repository = ToneDeskCloudRepository(db = firestoreDb, auth = activeAuth),
+                                        repository = ToneDeskCloudRepository(db = activeFirestore, auth = activeAuth),
                                         currentUserId = uid,
                                     )
                                 }
@@ -563,7 +575,7 @@ class MainActivity : ComponentActivity() {
                         onAddFolderClick = { openFolderTreeLauncher.launch(null) },
                         onRemoveSafFolder = viewModel::removeSafWhitelistFolder,
                         onToggleMediaStoreFolder = viewModel::toggleWhitelistFolderPath,
-                        onRescanLibrary = viewModel::scanLibrary,
+                        onRescanLibrary = { viewModel.scanLibrary(forceRescan = true) },
                         onClearAll = viewModel::clearWhitelistFolders,
                         onDismiss = { showLibraryFoldersDialog = false },
                     )
@@ -707,7 +719,7 @@ private fun ToneDeskRoot(
                             state = state,
                             onBack = viewModel::showPlayerHome,
                             onRequestPermission = onRequestAudioPermission,
-                            onRescan = viewModel::scanLibrary,
+                            onRescan = { viewModel.scanLibrary(forceRescan = true) },
                             onPickAudioFile = onPickAudioFile,
                             onAttachLrcForTrack = { trackId ->
                                 viewModel.prepareLrcAttachment(trackId)

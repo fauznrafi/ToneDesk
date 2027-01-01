@@ -258,8 +258,14 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     private var lastLoadedLyricsTrackId: String? = null
     private var pendingLrcTargetTrackId: String? = null
     private var bannerClearJob: kotlinx.coroutines.Job? = null
+    private var scanLibraryJob: kotlinx.coroutines.Job? = null
+    private var artworkEnrichJob: kotlinx.coroutines.Job? = null
     private var wasUsbDacConnected: Boolean = false
     private var lastScannedSafUris: Set<String> = emptySet()
+    private var hasInitializedSafUris: Boolean = false
+    private var hasLoadedInitialCacheAndPrefs: Boolean = false
+    private var hasCompletedLibraryScan: Boolean = false
+    private var lastAudioPermissionState: Boolean = LocalLibraryRepository.hasAudioPermission(ctx)
 
     // Cold-start playback restoration state
     private var savedPlaybackToRestore: LastPlaybackState? = null
@@ -311,6 +317,45 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             val canScanLocal = LocalLibraryRepository.hasAudioPermission(ctx)
             val prefs = preferencesStore.preferences.first()
             val hasSafFolders = prefs.whitelistFolderUris.isNotEmpty()
+            lastScannedSafUris = prefs.whitelistFolderUris
+            hasInitializedSafUris = true
+            lastAudioPermissionState = canScanLocal
+
+            // Phase 1: Restore cached library snapshot immediately on IO so songs appear at once
+            val cached = LocalLibraryRepository.loadLibraryCache(ctx)
+            if (cached.mediaTracks.isNotEmpty() || cached.safTracks.isNotEmpty()) {
+                val visibleMedia = if (canScanLocal) cached.mediaTracks else emptyList()
+                val visibleSaf = cached.safTracks.filter { it.sourceFolderKey in prefs.whitelistFolderUris }
+                if (visibleMedia.isNotEmpty() || visibleSaf.isNotEmpty()) {
+                    _uiState.update { state ->
+                        if (state.libraryTracks.isEmpty() && state.safTracks.isEmpty()) {
+                            state.copy(
+                                libraryTracks = visibleMedia,
+                                safTracks = visibleSaf,
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                    if (!hasUserInteractedWithPlayback && !savedIsDemo && !savedIsEmpty && !_uiState.value.isExternalSessionActive) {
+                        val candidates = _uiState.value.allAvailableTracks
+                        val matched = candidates.firstOrNull { it.id == saved.trackId }
+                            ?: saved.trackUri.takeIf { it.isNotBlank() }?.let { uriStr ->
+                                candidates.firstOrNull { it.contentUri?.toString() == uriStr }
+                            }
+                        if (matched != null) {
+                            hasRestoredTrackFromLibrary = true
+                            selectTrack(
+                                track = matched,
+                                autoPlay = false,
+                                stayOnCurrentTab = true,
+                                initialPositionMs = saved.positionMs,
+                                persistSnapshot = false,
+                            )
+                        }
+                    }
+                }
+            }
 
             if (!hasUserInteractedWithPlayback) {
                 when {
@@ -350,8 +395,14 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                             )
                         }
                     }
-                    // Otherwise wait for scanLibrary() to resolve the exact saved local/SAF track
                 }
+            }
+
+            hasLoadedInitialCacheAndPrefs = true
+
+            // Phase 2: Refresh library metadata progressively in the background on IO
+            if (canScanLocal || hasSafFolders) {
+                scanLibrary(forceRescan = false, silentBanner = true)
             }
         }
 
@@ -400,6 +451,9 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         val dndGranted = SilentDapManager.isPolicyAccessGranted(ctx)
         val dndActive = if (dndGranted) SilentDapManager.isSilentDapActive(ctx) else false
 
+        val permissionJustGranted = audioGranted && !lastAudioPermissionState
+        lastAudioPermissionState = audioGranted
+
         _uiState.update {
             it.copy(
                 hasAudioPermission = audioGranted,
@@ -408,15 +462,37 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 isSilentDapActive = dndActive,
             )
         }
-        if (audioGranted && _uiState.value.libraryTracks.isEmpty()) {
-            scanLibrary()
+        // Only trigger an automatic scan after initial cache restore finishes,
+        // on permission grant transitions, or if un-scanned with no active scan job.
+        if (hasLoadedInitialCacheAndPrefs &&
+            (permissionJustGranted || (audioGranted && !hasCompletedLibraryScan && scanLibraryJob?.isActive != true))
+        ) {
+            scanLibrary(forceRescan = permissionJustGranted, silentBanner = !permissionJustGranted)
         }
         signalMonitor.refresh()
     }
 
-    fun scanLibrary() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isScanningLibrary = true) }
+    fun scanLibrary(forceRescan: Boolean = false, silentBanner: Boolean = false) {
+        val audioGranted = LocalLibraryRepository.hasAudioPermission(ctx)
+        val currentSafUris = _uiState.value.preferences.whitelistFolderUris
+
+        if (!forceRescan) {
+            if (scanLibraryJob?.isActive == true) return
+            if (hasCompletedLibraryScan &&
+                currentSafUris == lastScannedSafUris &&
+                audioGranted == lastAudioPermissionState
+            ) {
+                return
+            }
+        }
+
+        scanLibraryJob?.cancel()
+        artworkEnrichJob?.cancel()
+
+        scanLibraryJob = viewModelScope.launch {
+            val hasExistingVisible = _uiState.value.libraryTracks.isNotEmpty() || _uiState.value.safTracks.isNotEmpty()
+            _uiState.update { it.copy(isScanningLibrary = !hasExistingVisible || forceRescan) }
+
             if (!hasLoadedSavedPlayback) {
                 savedPlaybackToRestore = preferencesStore.lastPlaybackState.first()
                 hasLoadedSavedPlayback = true
@@ -430,9 +506,42 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 }
             }
             val safUris = _uiState.value.preferences.whitelistFolderUris
+            val cachedSafById = _uiState.value.safTracks.associateBy { it.id }
             lastScannedSafUris = safUris
-            val mediaTracks = LocalLibraryRepository.scanDeviceLibrary(ctx)
-            val safScanned = LocalLibraryRepository.scanSafTreeFolders(ctx, safUris)
+            lastAudioPermissionState = audioGranted
+
+            val mediaTracks = if (audioGranted) {
+                LocalLibraryRepository.scanDeviceLibrary(ctx) { batch ->
+                    _uiState.update { state ->
+                        if (state.libraryTracks.isEmpty() || batch.size >= state.libraryTracks.size || forceRescan) {
+                            state.copy(
+                                libraryTracks = batch,
+                                hasAudioPermission = audioGranted,
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                }
+            } else {
+                emptyList()
+            }
+
+            val safScanned = if (safUris.isNotEmpty()) {
+                LocalLibraryRepository.scanSafTreeFolders(
+                    context = ctx,
+                    treeUris = safUris,
+                    cachedById = cachedSafById,
+                ) { batch ->
+                    _uiState.update { state ->
+                        state.copy(safTracks = batch)
+                    }
+                }
+            } else {
+                emptyList()
+            }
+
+            hasCompletedLibraryScan = true
             var trackToSelect: TrackItem? = null
             var restorePosMs = 0L
             val saved = savedPlaybackToRestore
@@ -442,7 +551,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     libraryTracks = mediaTracks,
                     safTracks = safScanned,
                     isScanningLibrary = false,
-                    hasAudioPermission = LocalLibraryRepository.hasAudioPermission(ctx),
+                    hasAudioPermission = audioGranted,
                 )
 
                 val shouldRestore = !hasRestoredTrackFromLibrary &&
@@ -465,7 +574,6 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                         trackToSelect = matched
                         restorePosMs = saved?.positionMs ?: 0L
                     } else if (candidates.isNotEmpty()) {
-                        // Only fall back to the first track if we already tried scanning SAF folders (if any)
                         val safExpectedAndEmpty = safUris.isNotEmpty() && safScanned.isEmpty()
                         if (!safExpectedAndEmpty || mediaTracks.isNotEmpty()) {
                             hasRestoredTrackFromLibrary = true
@@ -491,6 +599,10 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 }
                 updated
             }
+
+            // Persist fast metadata snapshot for instant warm launches
+            LocalLibraryRepository.saveLibraryCache(ctx, mediaTracks, safScanned)
+
             trackToSelect?.let { chosen ->
                 selectTrack(
                     track = chosen,
@@ -500,13 +612,43 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     persistSnapshot = false,
                 )
             }
-            val visibleCount = _uiState.value.allAvailableTracks.size
-            if (_uiState.value.preferences.hasWhitelistFolders) {
-                showBanner("$visibleCount whitelisted tracks indexed")
-            } else if (mediaTracks.isNotEmpty()) {
-                showBanner("${mediaTracks.size} local tracks indexed")
-            } else {
-                showBanner("No local audio files found")
+            if (!silentBanner) {
+                val visibleCount = _uiState.value.allAvailableTracks.size
+                if (_uiState.value.preferences.hasWhitelistFolders) {
+                    showBanner("$visibleCount whitelisted tracks indexed")
+                } else if (mediaTracks.isNotEmpty()) {
+                    showBanner("${mediaTracks.size} local tracks indexed")
+                } else {
+                    showBanner("No local audio files found")
+                }
+            }
+
+            // Lazily extract embedded artwork and any missing SAF tags in the background on IO
+            startBackgroundTrackEnrichment(mediaTracks + safScanned)
+        }
+    }
+
+    private fun startBackgroundTrackEnrichment(tracks: List<TrackItem>) {
+        if (tracks.isEmpty()) return
+        artworkEnrichJob?.cancel()
+        artworkEnrichJob = viewModelScope.launch(Dispatchers.IO) {
+            var anyUpdated = false
+            LocalLibraryRepository.enrichTracksInBackground(ctx, tracks) { updatedMap ->
+                anyUpdated = true
+                _uiState.update { state ->
+                    val newMedia = state.libraryTracks.map { updatedMap[it.id] ?: it }
+                    val newSaf = state.safTracks.map { updatedMap[it.id] ?: it }
+                    val newCurrent = state.currentTrack?.let { cur -> updatedMap[cur.id] ?: cur }
+                    state.copy(
+                        libraryTracks = newMedia,
+                        safTracks = newSaf,
+                        currentTrack = newCurrent,
+                    )
+                }
+            }
+            if (anyUpdated) {
+                val finalState = _uiState.value
+                LocalLibraryRepository.saveLibraryCache(ctx, finalState.libraryTracks, finalState.safTracks)
             }
         }
     }
@@ -1606,7 +1748,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             preferencesStore.setWhitelistFolderUris(updated)
             val name = LocalLibraryRepository.resolveSafFolderDisplayName(uriStr)
             showBanner("Added folder \"$name\"")
-            scanLibrary()
+            scanLibrary(forceRescan = true)
         }
     }
 
@@ -1626,6 +1768,8 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             preferencesStore.setWhitelistFolderUris(updated)
+            val snapshot = _uiState.value
+            LocalLibraryRepository.saveLibraryCache(ctx, snapshot.libraryTracks, snapshot.safTracks)
             val name = LocalLibraryRepository.resolveSafFolderDisplayName(uriStr)
             showBanner("Removed folder \"$name\"")
         }
@@ -1897,8 +2041,11 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                         eqBands = audioEngine.getEqBands(),
                     )
                 }
-                if (prefs.whitelistFolderUris != lastScannedSafUris && prefs.whitelistFolderUris.isNotEmpty()) {
-                    scanLibrary()
+                if (!hasInitializedSafUris) {
+                    hasInitializedSafUris = true
+                    lastScannedSafUris = prefs.whitelistFolderUris
+                } else if (prefs.whitelistFolderUris != lastScannedSafUris && prefs.whitelistFolderUris.isNotEmpty()) {
+                    scanLibrary(forceRescan = true)
                 }
                 val latestState = _uiState.value
                 val activeTrack = latestState.currentTrack

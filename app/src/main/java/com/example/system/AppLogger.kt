@@ -158,6 +158,8 @@ object AppLogger {
         info("AppLogger", "UncaughtExceptionHandler installed")
     }
 
+    private val firebaseInitLock = Any()
+
     /**
      * Safely ensures FirebaseApp is initialized on [context] without ever throwing.
      * Logs exact resource availability (without logging secret values) so missing
@@ -165,37 +167,39 @@ object AppLogger {
      */
     fun ensureFirebaseInitialized(context: Context, callerTag: String): Boolean {
         val appContext = context.applicationContext
-        return try {
-            if (FirebaseApp.getApps(appContext).isNotEmpty()) {
-                return true
-            }
-            val pkg = appContext.packageName
-            val res = appContext.resources
-            val hasAppId = res.getIdentifier("google_app_id", "string", pkg) != 0
-            val hasApiKey = res.getIdentifier("google_api_key", "string", pkg) != 0
-            val hasProjectId = res.getIdentifier("project_id", "string", pkg) != 0
+        return synchronized(firebaseInitLock) {
+            try {
+                if (FirebaseApp.getApps(appContext).isNotEmpty()) {
+                    return@synchronized true
+                }
+                val pkg = appContext.packageName
+                val res = appContext.resources
+                val hasAppId = res.getIdentifier("google_app_id", "string", pkg) != 0
+                val hasApiKey = res.getIdentifier("google_api_key", "string", pkg) != 0
+                val hasProjectId = res.getIdentifier("project_id", "string", pkg) != 0
 
-            val initialized = FirebaseApp.initializeApp(appContext)
-            if (initialized != null || FirebaseApp.getApps(appContext).isNotEmpty()) {
-                info(
-                    callerTag,
-                    "FirebaseApp initialized for $pkg (appId=$hasAppId, apiKey=$hasApiKey, projectId=$hasProjectId)",
-                )
-                true
-            } else {
+                val initialized = FirebaseApp.initializeApp(appContext)
+                if (initialized != null || FirebaseApp.getApps(appContext).isNotEmpty()) {
+                    info(
+                        callerTag,
+                        "FirebaseApp initialized for $pkg (appId=$hasAppId, apiKey=$hasApiKey, projectId=$hasProjectId)",
+                    )
+                    true
+                } else {
+                    error(
+                        callerTag,
+                        "FirebaseApp.initializeApp returned null for $pkg (appId=$hasAppId, apiKey=$hasApiKey, projectId=$hasProjectId). Check google-services.json in APK build.",
+                    )
+                    false
+                }
+            } catch (t: Throwable) {
                 error(
                     callerTag,
-                    "FirebaseApp.initializeApp returned null for $pkg (appId=$hasAppId, apiKey=$hasApiKey, projectId=$hasProjectId). Check google-services.json in APK build.",
+                    "FirebaseApp.initializeApp failed: ${t.javaClass.simpleName}: ${t.localizedMessage}",
+                    t,
                 )
                 false
             }
-        } catch (t: Throwable) {
-            error(
-                callerTag,
-                "FirebaseApp.initializeApp failed: ${t.javaClass.simpleName}: ${t.localizedMessage}",
-                t,
-            )
-            false
         }
     }
 }
