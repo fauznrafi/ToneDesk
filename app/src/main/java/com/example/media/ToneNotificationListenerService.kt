@@ -173,11 +173,22 @@ object MediaSessionBridge {
     }
 
     /**
-     * Releases the active external MediaController, pauses active-session listener callbacks,
+     * Pauses the active external player first (preventing double playback in the background),
+     * then releases the MediaController, pauses active-session listener callbacks,
      * and clears external session state so ToneDesk's local player regains media priority.
      */
     fun disconnect() {
         _isManuallyDisconnected.value = true
+        activeController?.let { controller ->
+            val pbState = controller.playbackState?.state
+            if (pbState == null ||
+                pbState == PlaybackState.STATE_PLAYING ||
+                pbState == PlaybackState.STATE_BUFFERING ||
+                pbState == PlaybackState.STATE_CONNECTING
+            ) {
+                runCatching { controller.transportControls.pause() }
+            }
+        }
         detachController()
         activeService?.pauseSessionsListener()
         _sessionState.value = ExternalSessionState()

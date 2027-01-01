@@ -221,9 +221,22 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     private val ctx = application.applicationContext
     private val preferencesStore = DapPreferencesStore(ctx)
     private val signalMonitor = SignalPathMonitor(ctx)
-    private val audioEngine = LocalAudioEngine(ctx) {
-        viewModelScope.launch { onTrackCompleted() }
-    }
+    private val audioEngine: LocalAudioEngine = LocalAudioEngine(
+        context = ctx,
+        onCompletion = {
+            viewModelScope.launch { onTrackCompleted() }
+        },
+        onAudioFocusLost = {
+            viewModelScope.launch {
+                if (_uiState.value.isPlaying && !_uiState.value.isExternalSessionActive) {
+                    val pos = audioEngine.getPositionMs()
+                    _uiState.update { it.copy(isPlaying = false, positionMs = pos) }
+                    savePlaybackSnapshot()
+                    syncMediaNotification(startServiceIfStopped = false)
+                }
+            }
+        },
+    )
 
     private val _uiState = MutableStateFlow(ToneDeskUiState())
     val uiState: StateFlow<ToneDeskUiState> = _uiState.asStateFlow()
@@ -756,9 +769,14 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
             }
             val current = _uiState.value.currentTrack
             if (current != null) {
-                audioEngine.play()
-                _uiState.update { it.copy(isPlaying = true) }
-                syncMediaNotification(startServiceIfStopped = true)
+                val started = audioEngine.play()
+                if (started) {
+                    _uiState.update { it.copy(isPlaying = true) }
+                    syncMediaNotification(startServiceIfStopped = true)
+                } else {
+                    _uiState.update { it.copy(isPlaying = false) }
+                    syncMediaNotification(startServiceIfStopped = false)
+                }
             }
         }
     }

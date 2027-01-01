@@ -2,11 +2,16 @@ package com.example.media
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.audiofx.Equalizer
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.example.model.EqBand
 import com.example.model.ReplayGainMode
 import com.example.model.TrackItem
@@ -30,8 +35,39 @@ import kotlin.math.sin
 class LocalAudioEngine(
     private val context: Context,
     private val onCompletion: () -> Unit,
+    private val onAudioFocusLost: (() -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val audioManager: AudioManager? = context.getSystemService(AudioManager::class.java)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus: Boolean = false
+    private var focusDuckMultiplier: Float = 1.0f
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                focusDuckMultiplier = 1.0f
+                pauseInternal(abandonFocus = true)
+                onAudioFocusLost?.invoke()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasAudioFocus = false
+                pauseInternal(abandonFocus = false)
+                onAudioFocusLost?.invoke()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusDuckMultiplier = 0.25f
+                applyEffectiveVolume()
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                focusDuckMultiplier = 1.0f
+                applyEffectiveVolume()
+            }
+        }
+    }
 
     private var mediaPlayer: MediaPlayer? = null
     private var equalizer: Equalizer? = null
@@ -51,6 +87,57 @@ class LocalAudioEngine(
     private var rampInMultiplier: Float = 1.0f
     private var rampInJob: Job? = null
     private var pendingSoftRampIn: Boolean = false
+
+    private fun buildMediaAudioAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+    private fun requestExclusiveAudioFocus(): Boolean {
+        val manager = audioManager ?: return true
+        if (hasAudioFocus) return true
+        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(buildMediaAudioAttributes())
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+                .build()
+                .also { audioFocusRequest = it }
+            runCatching { manager.requestAudioFocus(req) }
+                .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                manager.requestAudioFocus(
+                    audioFocusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN,
+                )
+            }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        }
+        hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        if (hasAudioFocus) {
+            focusDuckMultiplier = 1.0f
+        }
+        return hasAudioFocus
+    }
+
+    private fun abandonAudioFocus() {
+        val manager = audioManager ?: return
+        if (!hasAudioFocus && audioFocusRequest == null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { req ->
+                runCatching { manager.abandonAudioFocusRequest(req) }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { manager.abandonAudioFocus(audioFocusChangeListener) }
+        }
+        hasAudioFocus = false
+        focusDuckMultiplier = 1.0f
+    }
 
     fun getAudioSessionId(): Int = runCatching { mediaPlayer?.audioSessionId ?: 0 }.getOrDefault(0)
 
@@ -119,8 +206,13 @@ class LocalAudioEngine(
     }
 
     private fun applyEffectiveVolume() {
-        val gain = (computeReplayGainLinear(currentTrack) * fineTrimVolume * safetyCapMultiplier * rampInMultiplier)
-            .coerceIn(0.02f, 1.0f)
+        val gain = (
+            computeReplayGainLinear(currentTrack) *
+                fineTrimVolume *
+                safetyCapMultiplier *
+                rampInMultiplier *
+                focusDuckMultiplier
+            ).coerceIn(0.02f, 1.0f)
         if (isPrepared) {
             runCatching { mediaPlayer?.setVolume(gain, gain) }
         }
@@ -131,7 +223,7 @@ class LocalAudioEngine(
         autoPlay: Boolean,
         initialPositionMs: Long = 0L,
     ) {
-        stopAll()
+        stopAllInternal(abandonFocus = !autoPlay)
         currentTrack = track
         val clampedInitial = initialPositionMs.coerceAtLeast(0L)
 
@@ -142,19 +234,15 @@ class LocalAudioEngine(
                 clampedInitial
             }
             demoLastTickMs = System.currentTimeMillis()
-            demoPlaying = autoPlay
-            if (autoPlay) startDemoSynth(track.id)
+            val shouldStart = autoPlay && requestExclusiveAudioFocus()
+            demoPlaying = shouldStart
+            if (shouldStart) startDemoSynth(track.id)
             return
         }
 
         runCatching {
             val player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build(),
-                )
+                setAudioAttributes(buildMediaAudioAttributes())
                 setDataSource(context, track.contentUri)
                 setOnPreparedListener { mp ->
                     isPrepared = true
@@ -164,7 +252,7 @@ class LocalAudioEngine(
                         val seekTarget = if (maxDur > 0L) clampedInitial.coerceIn(0L, maxDur) else clampedInitial
                         runCatching { mp.seekTo(seekTarget.toInt()) }
                     }
-                    if (autoPlay) {
+                    if (autoPlay && requestExclusiveAudioFocus()) {
                         if (pendingSoftRampIn) {
                             pendingSoftRampIn = false
                             startSoftRampIn(1600L)
@@ -186,33 +274,43 @@ class LocalAudioEngine(
         }
     }
 
-    fun play() {
-        val track = currentTrack ?: return
+    fun play(): Boolean {
+        val track = currentTrack ?: return false
+        if (!requestExclusiveAudioFocus()) {
+            return false
+        }
         if (track.source == TrackSource.DEMO || track.contentUri == null) {
             if (!demoPlaying) {
                 demoPlaying = true
                 demoLastTickMs = System.currentTimeMillis()
                 startDemoSynth(track.id)
             }
-            return
+            return true
         }
         if (isPrepared) {
-            runCatching {
+            return runCatching {
                 if (pendingSoftRampIn) {
                     pendingSoftRampIn = false
                     startSoftRampIn(1600L)
                 }
                 mediaPlayer?.start()
-            }
+                true
+            }.getOrDefault(false)
         }
+        return false
     }
 
     fun pause() {
+        pauseInternal(abandonFocus = true)
+    }
+
+    private fun pauseInternal(abandonFocus: Boolean) {
         val track = currentTrack
         if (track == null || track.source == TrackSource.DEMO || track.contentUri == null) {
             syncDemoClock()
             demoPlaying = false
             stopDemoSynth()
+            if (abandonFocus) abandonAudioFocus()
             return
         }
         if (isPrepared) {
@@ -220,6 +318,7 @@ class LocalAudioEngine(
                 if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
             }
         }
+        if (abandonFocus) abandonAudioFocus()
     }
 
     fun seekTo(positionMs: Long) {
@@ -417,6 +516,10 @@ class LocalAudioEngine(
     }
 
     fun stopAll() {
+        stopAllInternal(abandonFocus = true)
+    }
+
+    private fun stopAllInternal(abandonFocus: Boolean) {
         rampInJob?.cancel()
         rampInJob = null
         demoPlaying = false
@@ -431,10 +534,13 @@ class LocalAudioEngine(
             mediaPlayer?.release()
         }
         mediaPlayer = null
+        if (abandonFocus) {
+            abandonAudioFocus()
+        }
     }
 
     fun release() {
-        stopAll()
+        stopAllInternal(abandonFocus = true)
         scope.cancel()
     }
 }
