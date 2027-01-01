@@ -348,8 +348,13 @@ fun SoundScreen(
                             .fillMaxWidth()
                             .testTag("sound_max_safe_vol_slider"),
                     )
+                    Text(
+                        text = stringResource(R.string.sound_safe_vol_helper),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.5.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     SoundToggleRow(
                         icon = Icons.Rounded.Tune,

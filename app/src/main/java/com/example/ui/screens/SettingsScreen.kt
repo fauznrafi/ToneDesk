@@ -56,6 +56,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.model.LyricsDisplayBehavior
+import com.example.model.LyricsProvider
+import com.example.model.LyricsProviderSelectionMode
 import com.example.model.QueueEndBehavior
 import com.example.model.ScreenOffVolumeBehavior
 import com.example.model.TrackClickBehavior
@@ -78,7 +81,16 @@ fun SettingsScreen(
     onThemeModeChange: (DapThemeMode) -> Unit,
     onAlwaysShowLyricsChange: (Boolean) -> Unit,
     onAutoFetchLyricsOnlineChange: (Boolean) -> Unit,
+    onLyricsDisplayBehaviorChange: (LyricsDisplayBehavior) -> Unit = {},
+    onLyricsProviderModeChange: (LyricsProviderSelectionMode) -> Unit = {},
+    onToggleLyricsProvider: (LyricsProvider) -> Unit = {},
+    onManualLyricsProviderChange: (LyricsProvider) -> Unit = {},
+    onEnableRomanizationChange: (Boolean) -> Unit = {},
+    onEnableTranslationIdChange: (Boolean) -> Unit = {},
+    onSaveGeminiApiKey: (String) -> Unit = {},
     onLyricsScaleChange: (Float) -> Unit,
+    onAdjustLyricsOffset: (Long) -> Unit = {},
+    onResetLyricsOffset: () -> Unit = {},
     onLockBlurChange: (Boolean) -> Unit,
     onPreviewLockScreen: () -> Unit,
     onFullScreenChange: (Boolean) -> Unit,
@@ -263,6 +275,34 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(thickness = 0.5.dp, color = toneColors.hairline)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = stringResource(R.string.sound_safe_vol_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        text = stringResource(R.string.sound_safe_vol_helper),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.5.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = stringResource(R.string.sound_soft_ramp_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        text = stringResource(R.string.sound_soft_ramp_desc),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.5.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
 
@@ -391,28 +431,18 @@ fun SettingsScreen(
                     .border(0.75.dp, toneColors.hairline, RoundedCornerShape(16.dp)),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_lyrics_show),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        Switch(
-                            checked = prefs.alwaysShowLyrics,
-                            onCheckedChange = onAlwaysShowLyricsChange,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = MaterialTheme.colorScheme.background,
-                                checkedTrackColor = toneColors.activeAccent,
-                            ),
-                            modifier = Modifier.testTag("settings_lyrics_toggle"),
-                        )
-                    }
+                    LyricsPluginsSection(
+                        prefs = prefs,
+                        onLyricsDisplayBehaviorChange = onLyricsDisplayBehaviorChange,
+                        onLyricsProviderModeChange = onLyricsProviderModeChange,
+                        onToggleLyricsProvider = onToggleLyricsProvider,
+                        onManualLyricsProviderChange = onManualLyricsProviderChange,
+                        onEnableRomanizationChange = onEnableRomanizationChange,
+                        onEnableTranslationIdChange = onEnableTranslationIdChange,
+                        onSaveGeminiApiKey = onSaveGeminiApiKey,
+                    )
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     HorizontalDivider(thickness = 0.5.dp, color = toneColors.hairline)
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -446,6 +476,88 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("settings_lyrics_scale_slider"),
                     )
 
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.settings_lyrics_offset),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_lyrics_offset_desc),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.5.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val offsetSec = prefs.lyricsOffsetMs / 1000.0
+                    val offsetText = when {
+                        prefs.lyricsOffsetMs == 0L -> "0.0s"
+                        prefs.lyricsOffsetMs > 0L -> "+%.1fs".format(offsetSec)
+                        else -> "%.1fs".format(offsetSec)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(0.75.dp, toneColors.hairline, RoundedCornerShape(10.dp))
+                                .clickable { onAdjustLyricsOffset(-500L) }
+                                .testTag("settings_lyrics_offset_minus"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "−0.5s",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(
+                                    0.75.dp,
+                                    if (prefs.lyricsOffsetMs != 0L) toneColors.activeAccent else toneColors.hairline,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable(onClick = onResetLyricsOffset)
+                                .testTag("settings_lyrics_offset_reset"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = offsetText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (prefs.lyricsOffsetMs != 0L) toneColors.activeAccent
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(0.75.dp, toneColors.hairline, RoundedCornerShape(10.dp))
+                                .clickable { onAdjustLyricsOffset(500L) }
+                                .testTag("settings_lyrics_offset_plus"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "+0.5s",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
                     HorizontalDivider(thickness = 0.5.dp, color = toneColors.hairline)
                     Spacer(modifier = Modifier.height(8.dp))
 

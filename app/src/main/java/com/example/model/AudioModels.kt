@@ -199,6 +199,24 @@ enum class QueueEndBehavior(val label: String) {
     REPEAT_LIST("Repeat list"),
 }
 
+enum class LyricsProvider(val label: String, val subtitle: String) {
+    LRCLIB("LRCLIB", "Open-source synced lyrics (.lrc)"),
+    NETEASE("Netease", "NetEase Cloud Music synced lyrics"),
+    KUGOU("KuGou", "KuGou Music KRC/LRC fallback"),
+}
+
+enum class LyricsProviderSelectionMode(val label: String) {
+    AUTO("Auto"),
+    MANUAL("Manual"),
+}
+
+enum class LyricsDisplayBehavior(val label: String, val subtitle: String) {
+    LEAVE_MANUAL("Leave Manual", "Tampilkan hanya saat dibuka manual"),
+    SHOW_WHEN_AVAILABLE("Show When Available", "Tampilkan otomatis saat lirik tersedia"),
+    ALWAYS_SHOW("Always Show", "Selalu tampilkan area lirik di Main Menu"),
+    NEVER_SHOW("Never Show", "Sembunyikan lirik inline di Main Menu"),
+}
+
 data class LibraryFolderInfo(
     val path: String,
     val displayName: String,
@@ -209,6 +227,7 @@ data class DapPreferences(
     val themeMode: DapThemeMode = DapThemeMode.OBSIDIAN,
     val alwaysShowLyrics: Boolean = true,
     val lyricsScalePercent: Float = 1.0f,
+    val lyricsOffsetMs: Long = 0L,
     val lockScreenFrostedBlur: Boolean = true,
     val lockScreenModeEnabled: Boolean = true,
     val fullScreenImmersive: Boolean = false,
@@ -220,6 +239,17 @@ data class DapPreferences(
     val favoriteTrackIds: Set<String> = emptySet(),
     val networkFeaturesEnabled: Boolean = true,
     val autoFetchLyricsOnline: Boolean = true,
+    val lyricsDisplayBehavior: LyricsDisplayBehavior = LyricsDisplayBehavior.ALWAYS_SHOW,
+    val lyricsProviderMode: LyricsProviderSelectionMode = LyricsProviderSelectionMode.AUTO,
+    val enabledLyricsProviders: Set<LyricsProvider> = setOf(
+        LyricsProvider.LRCLIB,
+        LyricsProvider.NETEASE,
+        LyricsProvider.KUGOU,
+    ),
+    val manualLyricsProvider: LyricsProvider = LyricsProvider.LRCLIB,
+    val enableRomanization: Boolean = false,
+    val enableTranslationId: Boolean = false,
+    val geminiApiKey: String = "",
     val usbDirectPreferred: Boolean = true,
     val bitPerfectModeEnabled: Boolean = false,
     val bitPerfectMaxSafeVolumePercent: Int = 20,

@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.lyrics.LrcParser
+import com.example.model.LyricsDisplayBehavior
 import com.example.model.LyricsDocument
 import com.example.model.RepeatMode
 import com.example.model.TrackSource
@@ -151,17 +152,40 @@ fun MainPlayerScreen(
                         state = state,
                         onDisconnectExternal = onDisconnectExternal,
                     )
-                    if (state.preferences.alwaysShowLyrics) {
-                        Spacer(modifier = Modifier.height(18.dp))
-                        InlineSyncedLyrics(
-                            lyrics = state.lyrics,
-                            positionMs = state.positionMs,
-                            scale = state.preferences.lyricsScalePercent,
-                            onOpenFullLyrics = onOpenFullLyrics,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(108.dp),
-                        )
+                    val behaviorWide = state.preferences.lyricsDisplayBehavior
+                    when {
+                        behaviorWide == LyricsDisplayBehavior.ALWAYS_SHOW ||
+                            (behaviorWide == LyricsDisplayBehavior.SHOW_WHEN_AVAILABLE && !state.lyrics.isEmpty) -> {
+                            Spacer(modifier = Modifier.height(18.dp))
+                            InlineSyncedLyrics(
+                                lyrics = state.lyrics,
+                                positionMs = state.positionMs,
+                                offsetMs = state.preferences.lyricsOffsetMs,
+                                scale = state.preferences.lyricsScalePercent,
+                                onOpenFullLyrics = onOpenFullLyrics,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(108.dp),
+                            )
+                        }
+                        behaviorWide == LyricsDisplayBehavior.LEAVE_MANUAL -> {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Surface(
+                                onClick = onOpenFullLyrics,
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                contentColor = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("main_manual_lyrics_button_wide"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.main_show_lyrics_manual),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(22.dp))
                     PlayerTransportSection(
@@ -217,17 +241,40 @@ fun MainPlayerScreen(
                     onDisconnectExternal = onDisconnectExternal,
                 )
 
-                if (state.preferences.alwaysShowLyrics) {
-                    Spacer(modifier = if (useScroll) Modifier.height(10.dp) else Modifier.weight(0.65f))
-                    InlineSyncedLyrics(
-                        lyrics = state.lyrics,
-                        positionMs = state.positionMs,
-                        scale = state.preferences.lyricsScalePercent,
-                        onOpenFullLyrics = onOpenFullLyrics,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(lyricHeight),
-                    )
+                val behaviorCompact = state.preferences.lyricsDisplayBehavior
+                when {
+                    behaviorCompact == LyricsDisplayBehavior.ALWAYS_SHOW ||
+                        (behaviorCompact == LyricsDisplayBehavior.SHOW_WHEN_AVAILABLE && !state.lyrics.isEmpty) -> {
+                        Spacer(modifier = if (useScroll) Modifier.height(10.dp) else Modifier.weight(0.65f))
+                        InlineSyncedLyrics(
+                            lyrics = state.lyrics,
+                            positionMs = state.positionMs,
+                            offsetMs = state.preferences.lyricsOffsetMs,
+                            scale = state.preferences.lyricsScalePercent,
+                            onOpenFullLyrics = onOpenFullLyrics,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(lyricHeight),
+                        )
+                    }
+                    behaviorCompact == LyricsDisplayBehavior.LEAVE_MANUAL -> {
+                        Spacer(modifier = if (useScroll) Modifier.height(10.dp) else Modifier.weight(0.65f))
+                        Surface(
+                            onClick = onOpenFullLyrics,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                            contentColor = MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("main_manual_lyrics_button"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.main_show_lyrics_manual),
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = if (useScroll) Modifier.height(10.dp) else Modifier.weight(0.65f))
@@ -395,6 +442,7 @@ private fun TrackTitleBlock(
 private fun InlineSyncedLyrics(
     lyrics: LyricsDocument,
     positionMs: Long,
+    offsetMs: Long,
     scale: Float,
     onOpenFullLyrics: () -> Unit,
     modifier: Modifier = Modifier,
@@ -422,8 +470,9 @@ private fun InlineSyncedLyrics(
         return
     }
 
-    val activeIndex = remember(lyrics, positionMs) {
-        LrcParser.findActiveIndex(lyrics, positionMs)
+    val adjustedPos = (positionMs + offsetMs).coerceAtLeast(0L)
+    val activeIndex = remember(lyrics, adjustedPos) {
+        LrcParser.findActiveIndex(lyrics, adjustedPos)
     }
 
     val prevLine = if (activeIndex > 0) lyrics.lines[activeIndex - 1] else null

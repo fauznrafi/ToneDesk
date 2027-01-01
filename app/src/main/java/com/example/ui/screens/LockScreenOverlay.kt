@@ -116,8 +116,9 @@ fun LockScreenOverlay(
     }
 
     val track = state.currentTrack
-    val activeIdx = remember(state.lyrics, state.positionMs) {
-        LrcParser.findActiveIndex(state.lyrics, state.positionMs)
+    val adjustedPosMs = (state.positionMs + state.preferences.lyricsOffsetMs).coerceAtLeast(0L)
+    val activeIdx = remember(state.lyrics, adjustedPosMs) {
+        LrcParser.findActiveIndex(state.lyrics, adjustedPosMs)
     }
     val currLine = if (activeIdx in state.lyrics.lines.indices) state.lyrics.lines[activeIdx].text else ""
     val nextLine = if (activeIdx + 1 in state.lyrics.lines.indices) state.lyrics.lines[activeIdx + 1].text else ""

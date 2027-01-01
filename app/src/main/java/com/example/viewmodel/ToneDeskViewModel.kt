@@ -6,7 +6,10 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.lyrics.EmbeddedLyricsExtractor
+import com.example.lyrics.LyricsAiEnhancer
 import com.example.lyrics.OnlineLyricsClient
+import com.example.lyrics.OnlineLyricsClient.LyricSearchOutcome
+import com.example.lyrics.OnlineLyricsClient.LyricSearchResult
 import com.example.media.LocalAudioEngine
 import com.example.media.LocalLibraryRepository
 import com.example.media.MediaSessionBridge
@@ -21,7 +24,10 @@ import com.example.model.EqBand
 import com.example.model.InstalledAppInfo
 import com.example.model.LibraryFolderInfo
 import com.example.model.LibrarySubTab
+import com.example.model.LyricsDisplayBehavior
 import com.example.model.LyricsDocument
+import com.example.model.LyricsProvider
+import com.example.model.LyricsProviderSelectionMode
 import com.example.model.PlaylistItem
 import com.example.model.QueueEndBehavior
 import com.example.model.RepeatMode
@@ -94,6 +100,11 @@ data class ToneDeskUiState(
     val statusBannerMessage: String? = null,
     val isSafeVolumeActive: Boolean = false,
     val safeVolumeWarningMessage: String? = null,
+    val isLyricsSearchVisible: Boolean = false,
+    val lyricsSearchQuery: String = "",
+    val isLyricsSearching: Boolean = false,
+    val lyricsSearchResults: List<LyricSearchResult> = emptyList(),
+    val lyricsSearchError: String? = null,
 ) {
     val availableFolders: List<LibraryFolderInfo>
         get() = libraryTracks
@@ -669,12 +680,196 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(isLockScreenVisible = false) }
     }
 
+    private var lyricsSearchJob: kotlinx.coroutines.Job? = null
+
     fun openFullLyrics() {
         _uiState.update { it.copy(isFullLyricsVisible = true) }
     }
 
     fun dismissFullLyrics() {
-        _uiState.update { it.copy(isFullLyricsVisible = false) }
+        lyricsSearchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isFullLyricsVisible = false,
+                isLyricsSearchVisible = false,
+                isLyricsSearching = false,
+            )
+        }
+    }
+
+    fun openLyricsSearch() {
+        val track = _uiState.value.currentTrack
+        val defaultArtist = track?.artist.orEmpty().takeUnless {
+            it.equals("Unknown Artist", ignoreCase = true) ||
+                it.equals("External Player", ignoreCase = true)
+        }.orEmpty()
+        val prefill = listOfNotNull(
+            track?.title?.trim()?.takeIf { it.isNotEmpty() },
+            defaultArtist.trim().takeIf { it.isNotEmpty() },
+        ).joinToString(" ")
+        _uiState.update {
+            it.copy(
+                isLyricsSearchVisible = true,
+                lyricsSearchQuery = it.lyricsSearchQuery.ifBlank { prefill }.let { existing ->
+                    if (existing.isBlank() || track == null) prefill else prefill.ifBlank { existing }
+                },
+                lyricsSearchError = null,
+            )
+        }
+        if (prefill.isNotBlank()) {
+            submitLyricsSearch()
+        }
+    }
+
+    fun dismissLyricsSearch() {
+        lyricsSearchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isLyricsSearchVisible = false,
+                isLyricsSearching = false,
+            )
+        }
+    }
+
+    fun updateLyricsSearchQuery(query: String) {
+        _uiState.update { it.copy(lyricsSearchQuery = query, lyricsSearchError = null) }
+    }
+
+    fun submitLyricsSearch() {
+        val state = _uiState.value
+        val query = state.lyricsSearchQuery.trim()
+        if (query.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    isLyricsSearching = false,
+                    lyricsSearchResults = emptyList(),
+                    lyricsSearchError = "Masukkan judul lagu atau nama artis untuk mencari lirik.",
+                )
+            }
+            return
+        }
+        if (!state.preferences.networkFeaturesEnabled) {
+            _uiState.update {
+                it.copy(
+                    isLyricsSearching = false,
+                    lyricsSearchResults = emptyList(),
+                    lyricsSearchError = "Fitur jaringan sedang nonaktif di Settings. Aktifkan Network features untuk mencari lirik online.",
+                )
+            }
+            return
+        }
+
+        lyricsSearchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isLyricsSearching = true,
+                lyricsSearchError = null,
+            )
+        }
+        val targetDurationMs = state.currentTrack?.durationMs ?: 0L
+        val prefs = state.preferences
+        lyricsSearchJob = viewModelScope.launch {
+            when (
+                val outcome = OnlineLyricsClient.searchLyrics(
+                    query = query,
+                    preferredDurationMs = targetDurationMs,
+                    providerMode = prefs.lyricsProviderMode,
+                    enabledProviders = prefs.enabledLyricsProviders,
+                    manualProvider = prefs.manualLyricsProvider,
+                )
+            ) {
+                is LyricSearchOutcome.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isLyricsSearching = false,
+                            lyricsSearchResults = outcome.results,
+                            lyricsSearchError = null,
+                        )
+                    }
+                }
+                LyricSearchOutcome.NotFound -> {
+                    _uiState.update {
+                        it.copy(
+                            isLyricsSearching = false,
+                            lyricsSearchResults = emptyList(),
+                            lyricsSearchError = "Lirik tidak ditemukan untuk \"$query\". Coba gunakan kata kunci judul atau artis yang lebih singkat.",
+                        )
+                    }
+                }
+                LyricSearchOutcome.NetworkError -> {
+                    _uiState.update {
+                        it.copy(
+                            isLyricsSearching = false,
+                            lyricsSearchResults = emptyList(),
+                            lyricsSearchError = "Gagal terhubung ke server lirik. Periksa koneksi internet Anda lalu coba lagi.",
+                        )
+                    }
+                }
+                LyricSearchOutcome.EmptyQuery -> {
+                    _uiState.update {
+                        it.copy(
+                            isLyricsSearching = false,
+                            lyricsSearchResults = emptyList(),
+                            lyricsSearchError = "Masukkan judul lagu atau nama artis untuk mencari lirik.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun applySearchedLyric(result: LyricSearchResult) {
+        val track = _uiState.value.currentTrack ?: return
+        viewModelScope.launch {
+            val savedDoc = OnlineLyricsClient.saveManualLyrics(
+                context = ctx,
+                trackId = track.id,
+                title = track.title,
+                artist = track.artist,
+                durationMs = track.durationMs,
+                result = result,
+            )
+            if (!savedDoc.isEmpty) {
+                if (lastLoadedLyricsTrackId == track.id || _uiState.value.currentTrack?.id == track.id) {
+                    _uiState.update {
+                        it.copy(
+                            lyrics = savedDoc,
+                            isLyricsSearchVisible = false,
+                            lyricsSearchError = null,
+                        )
+                    }
+                }
+                showBanner(
+                    if (savedDoc.isSynced) "Lirik tersinkronisasi disimpan offline"
+                    else "Lirik disimpan untuk diputar offline",
+                )
+                val prefs = _uiState.value.preferences
+                if (prefs.networkFeaturesEnabled &&
+                    prefs.geminiApiKey.isNotBlank() &&
+                    (prefs.enableRomanization || prefs.enableTranslationId)
+                ) {
+                    when (
+                        val enhanced = LyricsAiEnhancer.enhanceIfRequested(
+                            context = ctx,
+                            document = savedDoc,
+                            enableRomanization = prefs.enableRomanization,
+                            enableTranslationId = prefs.enableTranslationId,
+                            apiKey = prefs.geminiApiKey,
+                        )
+                    ) {
+                        is LyricsAiEnhancer.EnhanceOutcome.Enhanced -> {
+                            if (lastLoadedLyricsTrackId == track.id || _uiState.value.currentTrack?.id == track.id) {
+                                _uiState.update { it.copy(lyrics = enhanced.document) }
+                            }
+                        }
+                        is LyricsAiEnhancer.EnhanceOutcome.Failed -> showBanner(enhanced.message)
+                        LyricsAiEnhancer.EnhanceOutcome.Skipped -> Unit
+                    }
+                }
+            } else {
+                showBanner("Format lirik tidak valid, silakan pilih hasil lain.")
+            }
+        }
     }
 
     fun toggleFavoriteTrack(trackId: String) {
@@ -741,6 +936,9 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     } else state
                 }
                 if (_uiState.value.currentTrack?.id == inspected.id) {
+                    if (inspected.albumArtUri != track.albumArtUri) {
+                        cachedNotifTrackId = null
+                    }
                     syncMediaNotification(startServiceIfStopped = false)
                 }
             }
@@ -951,11 +1149,106 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setAlwaysShowLyrics(enabled: Boolean) {
-        viewModelScope.launch { preferencesStore.setAlwaysShowLyrics(enabled) }
+        viewModelScope.launch {
+            preferencesStore.setLyricsDisplayBehavior(
+                if (enabled) LyricsDisplayBehavior.ALWAYS_SHOW else LyricsDisplayBehavior.NEVER_SHOW,
+            )
+        }
+    }
+
+    fun setLyricsDisplayBehavior(behavior: LyricsDisplayBehavior) {
+        _uiState.update {
+            it.copy(
+                preferences = it.preferences.copy(
+                    lyricsDisplayBehavior = behavior,
+                    alwaysShowLyrics = behavior == LyricsDisplayBehavior.ALWAYS_SHOW ||
+                        behavior == LyricsDisplayBehavior.SHOW_WHEN_AVAILABLE,
+                ),
+            )
+        }
+        viewModelScope.launch { preferencesStore.setLyricsDisplayBehavior(behavior) }
+    }
+
+    fun setLyricsProviderMode(mode: LyricsProviderSelectionMode) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(lyricsProviderMode = mode)) }
+        viewModelScope.launch { preferencesStore.setLyricsProviderMode(mode) }
+    }
+
+    fun toggleLyricsProvider(provider: LyricsProvider) {
+        val current = _uiState.value.preferences.enabledLyricsProviders
+        val updated = if (provider in current) {
+            if (current.size <= 1) {
+                showBanner("Minimal 1 provider lirik harus tetap aktif.")
+                return
+            }
+            current - provider
+        } else {
+            current + provider
+        }
+        _uiState.update { it.copy(preferences = it.preferences.copy(enabledLyricsProviders = updated)) }
+        viewModelScope.launch { preferencesStore.setEnabledLyricsProviders(updated) }
+    }
+
+    fun setManualLyricsProvider(provider: LyricsProvider) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(manualLyricsProvider = provider)) }
+        viewModelScope.launch { preferencesStore.setManualLyricsProvider(provider) }
+        showBanner("Provider manual: ${provider.label}")
+    }
+
+    fun setEnableRomanization(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(enableRomanization = enabled)) }
+        viewModelScope.launch {
+            preferencesStore.setEnableRomanization(enabled)
+            if (enabled && _uiState.value.preferences.geminiApiKey.isBlank()) {
+                showBanner("Tambahkan Gemini API Key di bawah untuk mengaktifkan romanisasi.")
+            } else {
+                _uiState.value.currentTrack?.let { loadLyricsFor(it) }
+            }
+        }
+    }
+
+    fun setEnableTranslationId(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(enableTranslationId = enabled)) }
+        viewModelScope.launch {
+            preferencesStore.setEnableTranslationId(enabled)
+            if (enabled && _uiState.value.preferences.geminiApiKey.isBlank()) {
+                showBanner("Tambahkan Gemini API Key di bawah untuk mengaktifkan terjemahan.")
+            } else {
+                _uiState.value.currentTrack?.let { loadLyricsFor(it) }
+            }
+        }
+    }
+
+    fun saveGeminiApiKey(apiKey: String) {
+        val cleaned = apiKey.trim()
+        _uiState.update { it.copy(preferences = it.preferences.copy(geminiApiKey = cleaned)) }
+        viewModelScope.launch {
+            preferencesStore.setGeminiApiKey(cleaned)
+            if (cleaned.isNotBlank()) {
+                showBanner("Gemini API Key disimpan lokal di perangkat.")
+                val prefs = _uiState.value.preferences
+                if (prefs.enableRomanization || prefs.enableTranslationId) {
+                    _uiState.value.currentTrack?.let { loadLyricsFor(it) }
+                }
+            } else {
+                showBanner("Gemini API Key dihapus.")
+            }
+        }
     }
 
     fun setLyricsScale(scale: Float) {
         viewModelScope.launch { preferencesStore.setLyricsScale(scale) }
+    }
+
+    fun adjustLyricsOffset(deltaMs: Long) {
+        val next = (_uiState.value.preferences.lyricsOffsetMs + deltaMs).coerceIn(-10_000L, 10_000L)
+        _uiState.update { it.copy(preferences = it.preferences.copy(lyricsOffsetMs = next)) }
+        viewModelScope.launch { preferencesStore.setLyricsOffsetMs(next) }
+    }
+
+    fun resetLyricsOffset() {
+        _uiState.update { it.copy(preferences = it.preferences.copy(lyricsOffsetMs = 0L)) }
+        viewModelScope.launch { preferencesStore.setLyricsOffsetMs(0L) }
     }
 
     fun setLockScreenBlur(enabled: Boolean) {
@@ -1334,17 +1627,26 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
         lastLoadedLyricsTrackId = track.id
         viewModelScope.launch {
             val customUriStr = _uiState.value.customLrcUris[track.id]
+            // 1) Explicit user-picked local .lrc file URI
             var doc = if (!customUriStr.isNullOrBlank()) {
-                val fromCustom = EmbeddedLyricsExtractor.loadFromLrcUri(ctx, Uri.parse(customUriStr))
-                if (!fromCustom.isEmpty) fromCustom
-                else EmbeddedLyricsExtractor.loadLyricsForTrack(
-                    context = ctx,
-                    filePath = track.filePath,
-                    contentUri = track.contentUri,
-                    embeddedLrcFallback = track.embeddedLrc,
-                )
+                EmbeddedLyricsExtractor.loadFromLrcUri(ctx, Uri.parse(customUriStr))
             } else {
-                EmbeddedLyricsExtractor.loadLyricsForTrack(
+                LyricsDocument.Empty
+            }
+
+            // 2) User-selected lyrics saved via In-App Lyrics Search (always works offline)
+            if (doc.isEmpty) {
+                doc = OnlineLyricsClient.loadSavedManualLyrics(
+                    context = ctx,
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                )
+            }
+
+            // 3) Embedded tags or sidecar .lrc next to local audio file
+            if (doc.isEmpty) {
+                doc = EmbeddedLyricsExtractor.loadLyricsForTrack(
                     context = ctx,
                     filePath = track.filePath,
                     contentUri = track.contentUri,
@@ -1352,7 +1654,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 )
             }
 
-            // If playing from an external app and no local .lrc was attached, check matching local track
+            // 4) If playing from an external app and no local .lrc was attached, check matching local track
             if (doc.isEmpty && track.source == TrackSource.SESSION) {
                 val matchingLocal = _uiState.value.libraryTracks.firstOrNull { local ->
                     local.title.equals(track.title, ignoreCase = true) &&
@@ -1369,10 +1671,19 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            // Online auto-fetch via LRCLIB when enabled and Network features allows it
+            // 5) Check previously cached auto-fetched lyrics (works offline even with Network off)
+            if (doc.isEmpty) {
+                doc = OnlineLyricsClient.loadCachedAutoLyrics(
+                    context = ctx,
+                    title = track.title,
+                    artist = track.artist,
+                    durationMs = track.durationMs,
+                )
+            }
+
+            // 6) Multi-provider online auto-fallback (LRCLIB -> Netease -> KuGou) for local & streaming tracks
             val prefs = _uiState.value.preferences
             if (doc.isEmpty &&
-                track.source == TrackSource.SESSION &&
                 prefs.autoFetchLyricsOnline &&
                 prefs.networkFeaturesEnabled
             ) {
@@ -1382,11 +1693,43 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     artist = track.artist,
                     album = track.album,
                     durationMs = track.durationMs,
+                    providerMode = prefs.lyricsProviderMode,
+                    enabledProviders = prefs.enabledLyricsProviders,
+                    manualProvider = prefs.manualLyricsProvider,
                 )
             }
 
             if (lastLoadedLyricsTrackId == track.id) {
                 _uiState.update { it.copy(lyrics = doc) }
+            }
+
+            // 7) Optional Gemini romanization / Indonesian translation (only when enabled + key set)
+            if (!doc.isEmpty &&
+                prefs.networkFeaturesEnabled &&
+                prefs.geminiApiKey.isNotBlank() &&
+                (prefs.enableRomanization || prefs.enableTranslationId)
+            ) {
+                when (
+                    val enhanced = LyricsAiEnhancer.enhanceIfRequested(
+                        context = ctx,
+                        document = doc,
+                        enableRomanization = prefs.enableRomanization,
+                        enableTranslationId = prefs.enableTranslationId,
+                        apiKey = prefs.geminiApiKey,
+                    )
+                ) {
+                    is LyricsAiEnhancer.EnhanceOutcome.Enhanced -> {
+                        if (lastLoadedLyricsTrackId == track.id) {
+                            _uiState.update { it.copy(lyrics = enhanced.document) }
+                        }
+                    }
+                    is LyricsAiEnhancer.EnhanceOutcome.Failed -> {
+                        if (lastLoadedLyricsTrackId == track.id) {
+                            showBanner(enhanced.message)
+                        }
+                    }
+                    LyricsAiEnhancer.EnhanceOutcome.Skipped -> Unit
+                }
             }
         }
     }
@@ -1643,7 +1986,7 @@ class ToneDeskViewModel(application: Application) : AndroidViewModel(application
                     lockScreenModeEnabled = state.preferences.lockScreenModeEnabled,
                     isAudioActive = state.isPlaying,
                 )
-                delay(250L)
+                delay(if (state.isFullLyricsVisible && state.isPlaying) 40L else 100L)
             }
         }
     }

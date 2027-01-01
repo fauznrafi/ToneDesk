@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -14,6 +16,8 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.max
 import com.example.R
 import com.example.model.AudioFormatType
 import com.example.model.TrackItem
@@ -98,9 +102,16 @@ object LocalLibraryRepository {
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                         id,
                     )
-                    val artUri = if (albumId > 0L) {
+                    val mediaStoreArtUri = if (albumId > 0L) {
                         ContentUris.withAppendedId(albumArtBase, albumId)
                     } else null
+                    val artUri = resolveLocalArtworkUri(
+                        context = context,
+                        audioUri = contentUri,
+                        filePath = path,
+                        mediaStoreFallbackUri = mediaStoreArtUri,
+                        cacheKey = "local_$id",
+                    )
 
                     val spec = probeQuickFormat(format)
                     val dateAdded = if (dateAddedCol >= 0) cursor.getLong(dateAddedCol) else 0L
@@ -182,6 +193,11 @@ object LocalLibraryRepository {
         )
 
         runCatching {
+            val childDirs = mutableListOf<Pair<String, String>>()
+            val audioDocs = mutableListOf<Triple<String, String, Pair<String, Long>>>()
+            var folderCoverUri: Uri? = null
+            var folderCoverPriority = Int.MAX_VALUE
+
             context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -195,60 +211,86 @@ object LocalLibraryRepository {
                     val lastModifiedSec = if (modCol >= 0) cursor.getLong(modCol) / 1000L else 0L
 
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        traverseSafFolder(
-                            context = context,
-                            treeUri = treeUri,
-                            treeUriStr = treeUriStr,
-                            folderDocId = docId,
-                            currentFolderLabel = displayName.ifBlank { currentFolderLabel },
-                            depth = depth + 1,
-                            visited = visited,
-                            out = out,
-                        )
+                        childDirs.add(docId to displayName)
                     } else {
-                        val format = detectFormat(displayName.lowercase(), mime.lowercase()) ?: continue
-                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        var title = displayName.substringBeforeLast('.')
-                        var artist = "Unknown Artist"
-                        var album = currentFolderLabel.ifBlank { "Folder" }
-                        var durationMs = 0L
-
-                        val retriever = MediaMetadataRetriever()
-                        runCatching {
-                            retriever.setDataSource(context, docUri)
-                            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                                ?.takeIf { it.isNotBlank() }?.let { title = it }
-                            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                                ?.takeIf { it.isNotBlank() }?.let { artist = it }
-                            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                                ?.takeIf { it.isNotBlank() }?.let { album = it }
-                            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                ?.toLongOrNull()?.let { durationMs = it }
+                        val coverPrio = folderCoverPriority(displayName)
+                        if (coverPrio < folderCoverPriority) {
+                            folderCoverPriority = coverPrio
+                            folderCoverUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                         }
-                        runCatching { retriever.release() }
-
-                        val spec = probeQuickFormat(format)
-                        out.add(
-                            TrackItem(
-                                id = "saf_${docUri.toString().hashCode()}",
-                                title = title.ifBlank { displayName },
-                                artist = artist,
-                                album = album,
-                                durationMs = durationMs.coerceAtLeast(0L),
-                                format = format,
-                                bitDepth = spec.first,
-                                sampleRateHz = spec.second,
-                                bitrateKbps = if (format == AudioFormatType.MP3) 320 else 0,
-                                source = TrackSource.LOCAL,
-                                contentUri = docUri,
-                                filePath = "$currentFolderLabel/$displayName",
-                                fallbackArtRes = R.drawable.img_cover_midnight,
-                                dateAddedSec = lastModifiedSec,
-                                sourceFolderKey = treeUriStr,
-                            ),
-                        )
+                        if (detectFormat(displayName.lowercase(), mime.lowercase()) != null) {
+                            audioDocs.add(Triple(docId, displayName, mime to lastModifiedSec))
+                        }
                     }
                 }
+            }
+
+            childDirs.forEach { (docId, displayName) ->
+                traverseSafFolder(
+                    context = context,
+                    treeUri = treeUri,
+                    treeUriStr = treeUriStr,
+                    folderDocId = docId,
+                    currentFolderLabel = displayName.ifBlank { currentFolderLabel },
+                    depth = depth + 1,
+                    visited = visited,
+                    out = out,
+                )
+            }
+
+            audioDocs.forEach { (docId, displayName, meta) ->
+                val mime = meta.first
+                val lastModifiedSec = meta.second
+                val format = detectFormat(displayName.lowercase(), mime.lowercase()) ?: return@forEach
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val cacheKey = "saf_${docUri.toString().hashCode()}"
+                var title = displayName.substringBeforeLast('.')
+                var artist = "Unknown Artist"
+                var album = currentFolderLabel.ifBlank { "Folder" }
+                var durationMs = 0L
+                var embeddedArtUri: Uri? = null
+
+                val retriever = MediaMetadataRetriever()
+                runCatching {
+                    retriever.setDataSource(context, docUri)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                        ?.takeIf { it.isNotBlank() }?.let { title = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        ?.takeIf { it.isNotBlank() }?.let { artist = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                        ?.takeIf { it.isNotBlank() }?.let { album = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()?.let { durationMs = it }
+                    embeddedArtUri = saveEmbeddedPictureToCache(
+                        context = context,
+                        embeddedBytes = retriever.embeddedPicture,
+                        cacheKey = cacheKey,
+                    )
+                }
+                runCatching { retriever.release() }
+
+                val artUri = embeddedArtUri ?: folderCoverUri
+                val spec = probeQuickFormat(format)
+                out.add(
+                    TrackItem(
+                        id = cacheKey,
+                        title = title.ifBlank { displayName },
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs.coerceAtLeast(0L),
+                        format = format,
+                        bitDepth = spec.first,
+                        sampleRateHz = spec.second,
+                        bitrateKbps = if (format == AudioFormatType.MP3) 320 else 0,
+                        source = TrackSource.LOCAL,
+                        contentUri = docUri,
+                        filePath = "$currentFolderLabel/$displayName",
+                        albumArtUri = artUri,
+                        fallbackArtRes = R.drawable.img_cover_midnight,
+                        dateAddedSec = lastModifiedSec,
+                        sourceFolderKey = treeUriStr,
+                    ),
+                )
             }
         }
     }
@@ -312,10 +354,23 @@ object LocalLibraryRepository {
                 extractor.release()
             }
 
+            val resolvedArt = if (track.albumArtUri?.scheme == "file") {
+                track.albumArtUri
+            } else {
+                resolveLocalArtworkUri(
+                    context = context,
+                    audioUri = uri,
+                    filePath = track.filePath,
+                    mediaStoreFallbackUri = track.albumArtUri,
+                    cacheKey = track.id,
+                )
+            }
+
             track.copy(
                 sampleRateHz = sampleRate,
                 bitDepth = bitDepth,
                 bitrateKbps = bitrateKbps,
+                albumArtUri = resolvedArt,
             )
         }
 
@@ -325,10 +380,12 @@ object LocalLibraryRepository {
         val format = detectFormat(displayName.lowercase(), mime) ?: AudioFormatType.MP3
 
         val retriever = MediaMetadataRetriever()
+        val cacheKey = "saf_${uri.toString().hashCode()}"
         var title = displayName.substringBeforeLast('.')
         var artist = "Local File"
         var album = "Imported"
         var durationMs = 0L
+        var embeddedArtUri: Uri? = null
 
         runCatching {
             retriever.setDataSource(context, uri)
@@ -340,12 +397,17 @@ object LocalLibraryRepository {
                 ?.takeIf { it.isNotBlank() }?.let { album = it }
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()?.let { durationMs = it }
+            embeddedArtUri = saveEmbeddedPictureToCache(
+                context = context,
+                embeddedBytes = retriever.embeddedPicture,
+                cacheKey = cacheKey,
+            )
         }
         runCatching { retriever.release() }
 
         val spec = probeQuickFormat(format)
         val raw = TrackItem(
-            id = "saf_${uri.toString().hashCode()}",
+            id = cacheKey,
             title = title,
             artist = artist,
             album = album,
@@ -355,10 +417,102 @@ object LocalLibraryRepository {
             sampleRateHz = spec.second,
             source = TrackSource.LOCAL,
             contentUri = uri,
+            albumArtUri = embeddedArtUri,
             fallbackArtRes = R.drawable.img_cover_midnight,
         )
         inspectTrackTechnicalSpec(context, raw)
     }
+
+    private fun resolveLocalArtworkUri(
+        context: Context,
+        audioUri: Uri,
+        filePath: String?,
+        mediaStoreFallbackUri: Uri?,
+        cacheKey: String,
+    ): Uri? {
+        // Reuse cached embedded picture when already extracted
+        val cacheFile = artworkCacheFile(context, cacheKey)
+        if (cacheFile.exists() && cacheFile.length() > 0L) {
+            return Uri.fromFile(cacheFile)
+        }
+
+        // Priority 1: Embedded album art via MediaMetadataRetriever.getEmbeddedPicture()
+        val retriever = MediaMetadataRetriever()
+        val embeddedUri = runCatching {
+            retriever.setDataSource(context, audioUri)
+            saveEmbeddedPictureToCache(context, retriever.embeddedPicture, cacheKey)
+        }.getOrNull()
+        runCatching { retriever.release() }
+        if (embeddedUri != null) return embeddedUri
+
+        // Priority 2: Folder cover image fallback (cover.jpg, folder.jpg, front.jpg, etc.)
+        findFolderCoverFile(filePath)?.let { coverFile ->
+            return Uri.fromFile(coverFile)
+        }
+
+        // Priority 3: MediaStore album art URI if available
+        return mediaStoreFallbackUri
+    }
+
+    private fun artworkCacheFile(context: Context, cacheKey: String): File {
+        val dir = File(context.cacheDir, "album_art")
+        if (!dir.exists()) dir.mkdirs()
+        val safeName = cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return File(dir, "$safeName.jpg")
+    }
+
+    private fun saveEmbeddedPictureToCache(
+        context: Context,
+        embeddedBytes: ByteArray?,
+        cacheKey: String,
+    ): Uri? {
+        if (embeddedBytes == null || embeddedBytes.isEmpty()) return null
+        val target = artworkCacheFile(context, cacheKey)
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(embeddedBytes, 0, embeddedBytes.size, bounds)
+            val largest = max(bounds.outWidth, bounds.outHeight)
+            var sample = 1
+            while (largest / sample > MAX_CACHED_ART_PX) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val decoded = BitmapFactory.decodeByteArray(embeddedBytes, 0, embeddedBytes.size, opts)
+                ?: return null
+            FileOutputStream(target).use { out ->
+                decoded.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            decoded.recycle()
+            Uri.fromFile(target)
+        }.getOrNull()
+    }
+
+    private fun findFolderCoverFile(audioFilePath: String?): File? {
+        if (audioFilePath.isNullOrBlank()) return null
+        val parent = File(audioFilePath).parentFile ?: return null
+        if (!parent.exists() || !parent.isDirectory) return null
+        val children = runCatching { parent.listFiles() }.getOrNull() ?: return null
+        return children
+            .filter { it.isFile }
+            .mapNotNull { file ->
+                val prio = folderCoverPriority(file.name)
+                if (prio < Int.MAX_VALUE) prio to file else null
+            }
+            .minByOrNull { it.first }
+            ?.second
+    }
+
+    private fun folderCoverPriority(fileName: String): Int = when (fileName.lowercase()) {
+        "cover.jpg", "cover.jpeg" -> 0
+        "cover.png" -> 1
+        "folder.jpg", "folder.jpeg" -> 2
+        "folder.png" -> 3
+        "front.jpg", "front.jpeg" -> 4
+        "front.png" -> 5
+        else -> Int.MAX_VALUE
+    }
+
+    private const val MAX_CACHED_ART_PX = 640
 
     private fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
